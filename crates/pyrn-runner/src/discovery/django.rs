@@ -646,7 +646,12 @@ impl<'a> TransactionalDjangoFinder<'a> {
             if !shadowed_at_module_level || module_level_delegates_to_super {
                 if let Some(imp_defs) = self.imported_fixtures.get(&fx_name) {
                     for imp in imp_defs {
-                        dynamic |= imp.has_dynamic_getfixturevalue;
+                        if imp.has_dynamic_getfixturevalue {
+                            if self.django_context {
+                                return (true, true);
+                            }
+                            dynamic = true;
+                        }
                         for dep in &imp.params {
                             if visited.insert(dep.clone()) {
                                 queue.push_back(dep.clone());
@@ -691,7 +696,12 @@ impl<'a> TransactionalDjangoFinder<'a> {
             if shadowed_locally {
                 continue;
             }
-            active_dynamic |= imp.has_dynamic_getfixturevalue;
+            if imp.has_dynamic_getfixturevalue {
+                if self.django_context {
+                    return true;
+                }
+                active_dynamic = true;
+            }
             roots.extend(imp.params.iter().cloned());
         }
 
@@ -1011,7 +1021,10 @@ mod tests {
         ConftestTransactionalContext, has_transactional_django_db,
         has_transactional_django_db_with_context,
     };
-    use crate::discovery::discover_test_files;
+    use crate::discovery::{
+        DiscoveryEnv, DiscoveryOptions, discover_test_files,
+        discover_test_files_with_options_and_env,
+    };
     use crate::protocol::ResourceLane;
     use pyrn_core::config::PyrnConfig;
     use std::collections::BTreeSet;
@@ -1875,6 +1888,361 @@ mod tests {
         assert!(
             !f.has_transactional_django_db,
             "conftest fixtures with default-valued transactional_db=None must stay ordinary"
+        );
+    }
+
+    #[test]
+    fn discovery_propagates_dynamic_getfixturevalue_conftest_and_imported_fixtures() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests/dyn_conftest")).unwrap();
+        fs::create_dir_all(root.join("tests/dyn_auto")).unwrap();
+        fs::create_dir_all(root.join("tests/dyn_import")).unwrap();
+        fs::write(
+            root.join("pytest.ini"),
+            "[pytest]\nDJANGO_SETTINGS_MODULE = app.settings\ntestpaths = tests\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("tests/dyn_conftest/conftest.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture\n",
+                "def dyn_db(request):\n",
+                "    name = 'transactional_db'\n",
+                "    return request.getfixturevalue(name)\n",
+                "@pytest.fixture\n",
+                "def wrapped_dyn(dyn_db):\n",
+                "    return dyn_db\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/dyn_conftest/test_uses_dyn.py"),
+            "import pytest\n@pytest.mark.django_db\ndef test_a(dyn_db):\n    assert dyn_db is not None\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/dyn_conftest/test_uses_wrapped_dyn.py"),
+            "import pytest\n@pytest.mark.django_db\ndef test_a(wrapped_dyn):\n    assert wrapped_dyn is not None\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/dyn_conftest/test_unused_dyn.py"),
+            "import pytest\n@pytest.mark.django_db\ndef test_ord():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/dyn_conftest/test_shadowed_dyn.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture\n",
+                "def dyn_db():\n",
+                "    return 'safe'\n",
+                "@pytest.mark.django_db\n",
+                "def test_a(dyn_db):\n",
+                "    assert dyn_db == 'safe'\n",
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("tests/dyn_auto/conftest.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture(autouse=True)\n",
+                "def auto_dyn(request):\n",
+                "    name = 'transactional_db'\n",
+                "    return request.getfixturevalue(name)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/dyn_auto/test_ordinary.py"),
+            "import pytest\n@pytest.mark.django_db\ndef test_ord():\n    assert True\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("tests/dyn_import/helpers.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture\n",
+                "def imp_dyn(request):\n",
+                "    name = 'transactional_db'\n",
+                "    return request.getfixturevalue(name)\n",
+                "@pytest.fixture\n",
+                "def imp_wrap(imp_dyn):\n",
+                "    return imp_dyn\n",
+                "@pytest.fixture(autouse=True)\n",
+                "def imp_auto_dyn(request):\n",
+                "    name = 'transactional_db'\n",
+                "    return request.getfixturevalue(name)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/dyn_import/test_uses_imp_dyn.py"),
+            "import pytest\nfrom helpers import imp_dyn\n@pytest.mark.django_db\ndef test_a(imp_dyn):\n    assert imp_dyn is not None\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/dyn_import/test_uses_imp_wrap.py"),
+            "import pytest\nfrom helpers import imp_wrap\n@pytest.mark.django_db\ndef test_a(imp_wrap):\n    assert imp_wrap is not None\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/dyn_import/test_imp_auto_dyn.py"),
+            "import pytest\nfrom helpers import imp_auto_dyn\n@pytest.mark.django_db\ndef test_ord():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/dyn_import/test_unused_imp_dyn.py"),
+            "import pytest\nfrom helpers import imp_dyn\n@pytest.mark.django_db\ndef test_ord():\n    assert True\n",
+        )
+        .unwrap();
+
+        let files = discover_test_files(root, &[], None, &PyrnConfig::default()).expect("discover");
+        let by_path = |rel: &str| {
+            files
+                .iter()
+                .find(|f| f.rel_path == rel)
+                .unwrap_or_else(|| panic!("missing {rel}"))
+        };
+
+        for rel in [
+            "tests/dyn_conftest/test_uses_dyn.py",
+            "tests/dyn_conftest/test_uses_wrapped_dyn.py",
+            "tests/dyn_auto/test_ordinary.py",
+            "tests/dyn_import/test_uses_imp_dyn.py",
+            "tests/dyn_import/test_uses_imp_wrap.py",
+            "tests/dyn_import/test_imp_auto_dyn.py",
+        ] {
+            let f = by_path(rel);
+            assert_eq!(f.lane, ResourceLane::SqliteDjango, "{rel}");
+            assert!(
+                f.has_transactional_django_db,
+                "{rel} must propagate dynamic getfixturevalue as transactional in Django context"
+            );
+        }
+
+        for rel in [
+            "tests/dyn_conftest/test_unused_dyn.py",
+            "tests/dyn_conftest/test_shadowed_dyn.py",
+            "tests/dyn_import/test_unused_imp_dyn.py",
+        ] {
+            let f = by_path(rel);
+            assert_eq!(f.lane, ResourceLane::SqliteDjango, "{rel}");
+            assert!(
+                !f.has_transactional_django_db,
+                "{rel} must remain ordinary when dynamic fixture is unused or locally shadowed"
+            );
+        }
+
+        // Non-Django projects with dynamic `getfixturevalue` conftest fixtures must remain Hermetic.
+        let non_django_dir = tempfile::tempdir().expect("tempdir");
+        let nd_root = non_django_dir.path();
+        fs::create_dir_all(nd_root.join("tests")).unwrap();
+        fs::write(
+            nd_root.join("tests/conftest.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture\n",
+                "def dyn_backend(request):\n",
+                "    return request.getfixturevalue(request.param)\n",
+                "@pytest.fixture(autouse=True)\n",
+                "def auto_dyn_backend(request):\n",
+                "    key = 'mem_backend'\n",
+                "    return request.getfixturevalue(key)\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            nd_root.join("tests/test_plain.py"),
+            "def test_plain(dyn_backend):\n    assert dyn_backend is not None\n",
+        )
+        .unwrap();
+        let nd_files =
+            discover_test_files(nd_root, &[], None, &PyrnConfig::default()).expect("discover");
+        let plain = nd_files
+            .iter()
+            .find(|f| f.rel_path == "tests/test_plain.py")
+            .expect("test_plain.py");
+        assert_eq!(plain.lane, ResourceLane::Hermetic);
+        assert!(
+            !plain.has_transactional_django_db,
+            "non-Django dynamic getfixturevalue conftest fixtures must not trigger Django lane"
+        );
+    }
+
+    #[test]
+    fn discovery_preserves_user_plugin_db_override_while_excluding_synthetic_django_builtins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("repo");
+        let site_pkgs = dir.path().join("venv/Lib/site-packages");
+        fs::create_dir_all(root.join("tests/plug_override")).unwrap();
+        fs::create_dir_all(root.join("tests/plain_django")).unwrap();
+        fs::create_dir_all(site_pkgs.join("pytest_django-4.9.0.dist-info")).unwrap();
+        fs::create_dir_all(site_pkgs.join("pytest_django")).unwrap();
+        fs::write(
+            site_pkgs.join("pytest_django-4.9.0.dist-info/entry_points.txt"),
+            "[pytest11]\ndjango = pytest_django.plugin\n",
+        )
+        .unwrap();
+        fs::write(site_pkgs.join("pytest_django/__init__.py"), "").unwrap();
+        fs::write(site_pkgs.join("pytest_django/plugin.py"), "").unwrap();
+
+        fs::write(
+            root.join("pytest.ini"),
+            "[pytest]\nDJANGO_SETTINGS_MODULE = app.settings\ntestpaths = tests\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("user_db_override.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture\n",
+                "def db(transactional_db):\n",
+                "    return transactional_db\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/plug_override/conftest.py"),
+            "pytest_plugins = ['user_db_override']\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/plug_override/test_uses_db.py"),
+            "def test_uses_db(db):\n    assert db is not None\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/plug_override/test_marker_only.py"),
+            "import pytest\n@pytest.mark.django_db\ndef test_ord():\n    assert True\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/plain_django/test_uses_db.py"),
+            "import pytest\n@pytest.mark.django_db\ndef test_uses_db(db):\n    assert db is not None\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/plain_django/test_marker_only.py"),
+            "import pytest\n@pytest.mark.django_db\ndef test_ord():\n    assert True\n",
+        )
+        .unwrap();
+
+        let sp_str = site_pkgs.to_string_lossy().into_owned();
+        let (files_default, _) = discover_test_files_with_options_and_env(
+            &root,
+            &[],
+            None,
+            &PyrnConfig::default(),
+            &DiscoveryOptions::default(),
+            &DiscoveryEnv {
+                addopts: None,
+                plugins: None,
+                disable_plugin_autoload: false,
+                pythonpath: Some(&sp_str),
+                python_exe: None,
+                env_map: None,
+            },
+        )
+        .expect("discover default");
+        let by_path_default = |rel: &str| {
+            files_default
+                .iter()
+                .find(|f| f.rel_path == rel)
+                .unwrap_or_else(|| panic!("missing {rel}"))
+        };
+
+        // `pytest_plugins` user override of `db` propagates `transactional_db` even alongside
+        // installed synthetic `pytest-django` built-ins.
+        let plug_uses_db = by_path_default("tests/plug_override/test_uses_db.py");
+        assert_eq!(plug_uses_db.lane, ResourceLane::SqliteDjango);
+        assert!(
+            plug_uses_db.has_transactional_django_db,
+            "user pytest_plugins override of db(transactional_db) must classify db requester as transactional"
+        );
+        assert!(
+            !by_path_default("tests/plug_override/test_marker_only.py").has_transactional_django_db,
+            "marker-only test must stay ordinary when user plugin overrides non-autouse db"
+        );
+        // Without the user override, synthetic `pytest-django` built-ins must keep ordinary `db`
+        // tests non-transactional.
+        assert!(
+            !by_path_default("tests/plain_django/test_uses_db.py").has_transactional_django_db,
+            "synthetic pytest-django built-in db must remain ordinary"
+        );
+        assert!(
+            !by_path_default("tests/plain_django/test_marker_only.py").has_transactional_django_db
+        );
+
+        // CLI `-p user_db_override` must likewise propagate the user's `db(transactional_db)`
+        // override across the suite even with installed `pytest-django` active.
+        let (files_cli_plugin, _) = discover_test_files_with_options_and_env(
+            &root,
+            &[],
+            None,
+            &PyrnConfig::default(),
+            &DiscoveryOptions::default(),
+            &DiscoveryEnv {
+                addopts: Some("-p user_db_override"),
+                plugins: None,
+                disable_plugin_autoload: false,
+                pythonpath: Some(&sp_str),
+                python_exe: None,
+                env_map: None,
+            },
+        )
+        .expect("discover with -p user_db_override");
+        let by_path_cli = |rel: &str| {
+            files_cli_plugin
+                .iter()
+                .find(|f| f.rel_path == rel)
+                .unwrap_or_else(|| panic!("missing {rel}"))
+        };
+        assert!(
+            by_path_cli("tests/plain_django/test_uses_db.py").has_transactional_django_db,
+            "-p user_db_override must classify db requester as transactional"
+        );
+        assert!(!by_path_cli("tests/plain_django/test_marker_only.py").has_transactional_django_db);
+
+        // Non-Django repo with installed `pytest-django` in `site-packages` must keep synthetic
+        // `live_server` Django-context-gated.
+        let nd_root = dir.path().join("non_django_repo");
+        fs::create_dir_all(nd_root.join("tests")).unwrap();
+        fs::write(
+            nd_root.join("tests/test_live.py"),
+            "def test_live(live_server):\n    assert live_server is not None\n",
+        )
+        .unwrap();
+        let (nd_files, _) = discover_test_files_with_options_and_env(
+            &nd_root,
+            &[],
+            None,
+            &PyrnConfig::default(),
+            &DiscoveryOptions::default(),
+            &DiscoveryEnv {
+                addopts: None,
+                plugins: None,
+                disable_plugin_autoload: false,
+                pythonpath: Some(&sp_str),
+                python_exe: None,
+                env_map: None,
+            },
+        )
+        .expect("discover non-django with installed pytest-django");
+        let nd_live = nd_files
+            .iter()
+            .find(|f| f.rel_path == "tests/test_live.py")
+            .expect("test_live.py");
+        assert_eq!(nd_live.lane, ResourceLane::Hermetic);
+        assert!(
+            !nd_live.has_transactional_django_db,
+            "synthetic pytest-django live_server must stay Django-context-gated in non-Django repos"
         );
     }
 }

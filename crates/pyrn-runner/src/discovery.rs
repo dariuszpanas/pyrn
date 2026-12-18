@@ -200,7 +200,9 @@ pub(crate) fn detect_django_project_on_disk(
     for cf_path in conftest_candidates {
         if cf_path.is_file()
             && let Some(text) = read_text_lossy(&cf_path)
-            && (file_mentions_django(&text) || text.contains("django_db"))
+            && (file_mentions_django(&text)
+                || text.contains("django_db")
+                || text.contains("transactional_db"))
         {
             return true;
         }
@@ -6112,6 +6114,11 @@ pub(crate) struct ConftestFixtureDef {
     /// True when imported via `pytest_plugins` (a global non-conftest plugin), which pytest
     /// attaches to `Session` rather than any enclosing `Package` collector node.
     from_session_plugin: bool,
+    /// True only on curated synthetic `pytest-django` built-in fixture summaries constructed in
+    /// `known_installed_pytest11_summary` (never on user `conftest.py`, `pytest_plugins`, or `-p`
+    /// plugin fixtures, even when they override built-in fixture names such as `db`).
+    #[serde(default)]
+    is_synthetic_django_builtin: bool,
     params: Vec<String>,
 }
 
@@ -6197,8 +6204,10 @@ struct EffectiveConftestModuleScope {
     class_names: BTreeSet<String>,
     transactional_django_names: BTreeSet<String>,
     live_server_names: BTreeSet<String>,
+    dynamic_getfixturevalue_names: BTreeSet<String>,
     autouse_transactional_django_names: BTreeSet<String>,
     autouse_live_server_names: BTreeSet<String>,
+    autouse_dynamic_getfixturevalue_names: BTreeSet<String>,
     known_safe_names: BTreeSet<String>,
     unresolved_imported_names: BTreeSet<String>,
     /// Fixture name -> enclosing pytest `Package` directories (`<dir>/__init__.py`) whose
@@ -7183,6 +7192,7 @@ fn parse_conftest_module_fixtures_from_lines(
                         is_async,
                         autouse: meta.autouse,
                         from_session_plugin: false,
+                        is_synthetic_django_builtin: false,
                         params,
                     });
                     active_fixture_def = Some((indent, idx));
@@ -21523,6 +21533,7 @@ fn make_plugin_fixture_with_deps(
         is_async: false,
         autouse,
         from_session_plugin: true,
+        is_synthetic_django_builtin: false,
         params: deps.iter().map(|&d| d.to_owned()).collect(),
     }
 }
@@ -21836,9 +21847,10 @@ fn known_installed_pytest11_summary(
                 ),
             ];
             for &(name, autouse, deps) in specs {
-                s.defs.push(make_plugin_fixture_with_deps(
-                    name, false, false, false, autouse, deps,
-                ));
+                let mut def =
+                    make_plugin_fixture_with_deps(name, false, false, false, autouse, deps);
+                def.is_synthetic_django_builtin = true;
+                s.defs.push(def);
             }
             Some(s)
         }
@@ -25036,24 +25048,7 @@ fn resolve_effective_conftest_module_scope<'a>(
             [django::CONTEXTUAL_TRANSACTIONAL_FIXTURE.to_owned()]
                 .into_iter()
                 .collect();
-        // Exclude only `pytest-django`'s own synthetic/internal built-in plugin fixtures so
-        // `live_server` remains Django-context-gated and `_django_db_helper` / `_django_db_marker`
-        // never poison ordinary Django tests, while user `pytest_plugins` / `-p` fixtures
-        // propagate transactional dependencies and `autouse` cleanly.
-        let is_builtin_pytest_django_plugin_fixture = |d: &ConftestFixtureDef| -> bool {
-            d.from_session_plugin
-                && matches!(
-                    d.name.as_str(),
-                    "transactional_db"
-                        | "django_db_reset_sequences"
-                        | "live_server"
-                        | "_django_db_helper"
-                        | "_django_db_marker"
-                        | "_django_setup_unittest"
-                        | "db"
-                        | "django_db_serialized_rollback"
-                )
-        };
+        let mut dynamic_getfixturevalue_names: BTreeSet<String> = BTreeSet::new();
         for d in &all_defs {
             if d.is_module_scope || d.is_package_scope || (d.is_async && async_fixtures_share_loop)
             {
@@ -25064,6 +25059,9 @@ fn resolve_effective_conftest_module_scope<'a>(
             }
             if d.is_class_scope {
                 class_names.insert(d.name.clone());
+            }
+            if !d.is_synthetic_django_builtin && d.has_dynamic_getfixturevalue {
+                dynamic_getfixturevalue_names.insert(d.name.clone());
             }
         }
 
@@ -25087,7 +25085,13 @@ fn resolve_effective_conftest_module_scope<'a>(
                 {
                     changed = true;
                 }
-                if !is_builtin_pytest_django_plugin_fixture(d) {
+                // Exclude only curated synthetic `pytest-django` built-ins (identified by
+                // provenance, never by fixture name) so `live_server` remains Django-context-gated
+                // and synthetic `_django_db_helper` / `_django_db_marker` never poison ordinary
+                // Django tests, while user `conftest.py`, `pytest_plugins`, and `-p` fixtures
+                // (including user overrides of `db`) propagate transactional and dynamic
+                // `getfixturevalue` dependencies cleanly.
+                if !d.is_synthetic_django_builtin {
                     if d.params
                         .iter()
                         .any(|p| transactional_django_names.contains(p))
@@ -25097,6 +25101,13 @@ fn resolve_effective_conftest_module_scope<'a>(
                     }
                     if d.params.iter().any(|p| live_server_names.contains(p))
                         && live_server_names.insert(d.name.clone())
+                    {
+                        changed = true;
+                    }
+                    if d.params
+                        .iter()
+                        .any(|p| dynamic_getfixturevalue_names.contains(p))
+                        && dynamic_getfixturevalue_names.insert(d.name.clone())
                     {
                         changed = true;
                     }
@@ -25165,7 +25176,7 @@ fn resolve_effective_conftest_module_scope<'a>(
             .iter()
             .filter(|d| {
                 d.autouse
-                    && !is_builtin_pytest_django_plugin_fixture(d)
+                    && !d.is_synthetic_django_builtin
                     && transactional_django_names.contains(&d.name)
             })
             .map(|d| d.name.clone())
@@ -25173,9 +25184,16 @@ fn resolve_effective_conftest_module_scope<'a>(
         let autouse_live_server_names: BTreeSet<String> = all_defs
             .iter()
             .filter(|d| {
+                d.autouse && !d.is_synthetic_django_builtin && live_server_names.contains(&d.name)
+            })
+            .map(|d| d.name.clone())
+            .collect();
+        let autouse_dynamic_getfixturevalue_names: BTreeSet<String> = all_defs
+            .iter()
+            .filter(|d| {
                 d.autouse
-                    && !is_builtin_pytest_django_plugin_fixture(d)
-                    && live_server_names.contains(&d.name)
+                    && !d.is_synthetic_django_builtin
+                    && dynamic_getfixturevalue_names.contains(&d.name)
             })
             .map(|d| d.name.clone())
             .collect();
@@ -25188,8 +25206,10 @@ fn resolve_effective_conftest_module_scope<'a>(
                 class_names,
                 transactional_django_names,
                 live_server_names,
+                dynamic_getfixturevalue_names,
                 autouse_transactional_django_names,
                 autouse_live_server_names,
+                autouse_dynamic_getfixturevalue_names,
                 known_safe_names,
                 unresolved_imported_names,
                 package_fixture_owners,
@@ -26199,7 +26219,9 @@ fn discover_test_files_inner(
                             || ancestor_conftest_uses_serial_pytestmark(&root_canon, parent_dir, m))
                         && !exclude_markers.is_some_and(|expr| marker_excluded_by_expr(expr, m))
                 }));
-        let django_context = project_uses_django || file_mentions_django(&content);
+        let has_file_db_indicator = is_py && has_django_db_indicator(&content, project_uses_django);
+        let django_context =
+            project_uses_django || file_mentions_django(&content) || has_file_db_indicator;
         let has_transactional_django_db = if !is_py {
             false
         } else {
@@ -26212,6 +26234,9 @@ fn discover_test_files_inner(
                 if django_context {
                     conftest_tx_names.extend(scope.live_server_names.iter().cloned());
                     conftest_autouse_names.extend(scope.autouse_live_server_names.iter().cloned());
+                    conftest_tx_names.extend(scope.dynamic_getfixturevalue_names.iter().cloned());
+                    conftest_autouse_names
+                        .extend(scope.autouse_dynamic_getfixturevalue_names.iter().cloned());
                 }
             }
             let conftest_ctx = django::ConftestTransactionalContext {
@@ -26227,9 +26252,7 @@ fn discover_test_files_inner(
                 &conftest_ctx,
             )
         };
-        let has_db = is_py
-            && (has_django_db_indicator(&content, project_uses_django)
-                || has_transactional_django_db);
+        let has_db = has_file_db_indicator || has_transactional_django_db;
 
         let lane = if has_serial {
             ResourceLane::SerialExternal
@@ -30655,6 +30678,7 @@ mod tests {
                 is_async: false,
                 autouse: true,
                 from_session_plugin: true,
+                is_synthetic_django_builtin: true,
                 params: vec!["request".to_owned()],
             }],
             dynamic_module_scope: true,
