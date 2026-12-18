@@ -2972,25 +2972,69 @@ pub async fn execute_unified_run_with_empty_exit_code(
     } else {
         true
     };
-    let mut executed_full_files = collect_executed_full_files(
+    let executed_full_files = collect_executed_full_files(
         &report,
         &resolved_targets,
         &effective_opt_cfg,
         Some(&exclude_by_file),
         Some(&cached_base_nodeids),
     );
-    // Permanently tainted files executed without tracing must retain any previously
-    // persisted dynamic traces rather than being pruned as if freshly observed.
-    if !untraced_permanently_tainted_files.is_empty() {
+    // Permanently tainted files executed without tracing must NOT retain stale prior
+    // full-looking traces (whose runtime dependencies may have changed since the last
+    // traced run). Synthesize minimal `call_monitoring_skipped = true` markers for
+    // persistence so TIA fails closed while keeping `report.traces` unchanged.
+    let untraced_tainted_markers: Vec<DynamicTestTrace> = if untraced_permanently_tainted_files
+        .is_empty()
+    {
+        Vec::new()
+    } else {
         let traced_files: BTreeSet<String> = report
             .traces
             .iter()
             .map(|tr| normalize_rel_path(&tr.file_path))
             .collect();
-        executed_full_files.retain(|file| {
-            !untraced_permanently_tainted_files.contains(file) || traced_files.contains(file)
-        });
-    }
+        let mut markers = Vec::new();
+        let mut covered_files = BTreeSet::new();
+        for r in &report.results {
+            if r.outcome == TestOutcome::Cached || r.nodeid.starts_with("<session teardown:") {
+                continue;
+            }
+            let Some(file) = r.nodeid.split("::").next().map(normalize_rel_path) else {
+                continue;
+            };
+            if !untraced_permanently_tainted_files.contains(&file) || traced_files.contains(&file) {
+                continue;
+            }
+            covered_files.insert(file.clone());
+            markers.push(DynamicTestTrace {
+                nodeid: r.nodeid.clone(),
+                file_path: file,
+                outcome: r.outcome.as_str().to_owned(),
+                duration_ms: r.total_ms,
+                call_monitoring_skipped: true,
+                ..DynamicTestTrace::default()
+            });
+        }
+        for tr in dynamic_idx.by_nodeid.values() {
+            let file = normalize_rel_path(&tr.file_path);
+            if untraced_permanently_tainted_files.contains(&file)
+                && !traced_files.contains(&file)
+                && !covered_files.contains(&file)
+                && !tr.call_monitoring_skipped
+            {
+                markers.push(DynamicTestTrace {
+                    nodeid: tr.nodeid.clone(),
+                    file_path: file,
+                    outcome: tr.outcome.clone(),
+                    duration_ms: tr.duration_ms,
+                    call_monitoring_skipped: true,
+                    ..DynamicTestTrace::default()
+                });
+            }
+        }
+        markers
+    };
+    let mut persisted_untraced_tainted_markers = false;
     if let (Some(cas), Some(cas_env_fp), Some((_, client_rt_fp))) = (
         cas_opt.as_mut(),
         cas_env_fp_opt.as_deref(),
@@ -3024,7 +3068,8 @@ pub async fn execute_unified_run_with_empty_exit_code(
         // and which backend guarantees still hold across the whole file.
         let mut updated_graph_opt: Option<DependencyGraph> = None;
         let mut traces_changed_graph_inputs = false;
-        if !report.traces.is_empty() {
+        if !report.traces.is_empty() || !untraced_tainted_markers.is_empty() {
+            persisted_untraced_tainted_markers = true;
             let persisted_py_ver = probed_py_ver
                 .get_or_insert_with(|| {
                     resolve_python_version_for_trace(
@@ -3035,9 +3080,20 @@ pub async fn execute_unified_run_with_empty_exit_code(
                 })
                 .clone();
 
+            let incoming_for_persist: std::borrow::Cow<'_, [DynamicTestTrace]> =
+                if untraced_tainted_markers.is_empty() {
+                    std::borrow::Cow::Borrowed(report.traces.as_slice())
+                } else {
+                    let mut combined =
+                        Vec::with_capacity(report.traces.len() + untraced_tainted_markers.len());
+                    combined.extend(report.traces.iter().cloned());
+                    combined.extend(untraced_tainted_markers.iter().cloned());
+                    std::borrow::Cow::Owned(combined)
+                };
+
             let merged_list = merge_traces_for_export(
                 Some(&dynamic_idx),
-                &report.traces,
+                incoming_for_persist.as_ref(),
                 &project_root,
                 &executed_full_files,
                 false,
@@ -3058,8 +3114,12 @@ pub async fn execute_unified_run_with_empty_exit_code(
             } else {
                 &ambient
             };
-            traces_changed_graph_inputs =
-                trace_graph_inputs_changed(&dynamic_idx, &report, merged_list.len(), local_backend);
+            traces_changed_graph_inputs = trace_graph_inputs_changed_for_traces(
+                &dynamic_idx,
+                incoming_for_persist.as_ref(),
+                merged_list.len(),
+                local_backend,
+            );
             // Release the superseded index before serializing the snapshots and
             // constructing replacement aggregates. Large indexes can own millions of strings.
             release_dynamic_trace_index(std::mem::take(&mut dynamic_idx));
@@ -3082,11 +3142,16 @@ pub async fn execute_unified_run_with_empty_exit_code(
             if shared_trace_path != persisted_trace_path {
                 let existing_shared = read_trace_text(&shared_trace_path)
                     .and_then(|raw| serde_json::from_str::<DynamicTraceFile>(&raw).ok());
-                let incoming_all_call_skipped = !report.traces.is_empty()
-                    && report.traces.iter().all(|tr| tr.call_monitoring_skipped);
-                let incoming_backend = merged_traces_backend(None, &report.traces, Some(&report));
-                let shared_merged =
-                    merge_traces_union_non_destructive(existing_shared.clone(), &report.traces);
+                let incoming_all_call_skipped = !incoming_for_persist.is_empty()
+                    && incoming_for_persist
+                        .iter()
+                        .all(|tr| tr.call_monitoring_skipped);
+                let incoming_backend =
+                    merged_traces_backend(None, incoming_for_persist.as_ref(), Some(&report));
+                let shared_merged = merge_traces_union_non_destructive(
+                    existing_shared.clone(),
+                    incoming_for_persist.as_ref(),
+                );
                 let shared_backend = if incoming_all_call_skipped
                     && !report.unverified_audit_callback
                     && !report.traces.iter().any(|tr| {
@@ -3145,8 +3210,9 @@ pub async fn execute_unified_run_with_empty_exit_code(
             }
 
             dynamic_idx = DynamicTraceIndex::from_trace_file(seed_trace);
-            if traces_changed_graph_inputs
-                || !tiers_share_graph_config(run_cfg.tier, effective_tier)
+            if !report.traces.is_empty()
+                && (traces_changed_graph_inputs
+                    || !tiers_share_graph_config(run_cfg.tier, effective_tier))
             {
                 let (re_cfg, _) = base_graph_cfg.clone().effective_for_tier(effective_tier);
                 verified_boot_absence = verify_boot_absence(&project_root, &dynamic_idx);
@@ -3581,6 +3647,77 @@ pub async fn execute_unified_run_with_empty_exit_code(
 
             if !empty_to_seed.is_empty() {
                 cas.put_empty_collection_batch(&empty_to_seed)?;
+            }
+        }
+    }
+    if !persisted_untraced_tainted_markers
+        && cas_opt.is_some()
+        && !untraced_tainted_markers.is_empty()
+    {
+        let existing_shared = (shared_trace_path != persisted_trace_path)
+            .then(|| {
+                read_trace_text(&shared_trace_path)
+                    .and_then(|raw| serde_json::from_str::<DynamicTraceFile>(&raw).ok())
+            })
+            .flatten();
+        let has_stale_prior = untraced_tainted_markers.iter().any(|m| {
+            dynamic_idx
+                .by_test_file
+                .get(&m.file_path)
+                .is_some_and(|agg| !agg.call_monitoring_skipped)
+                || existing_shared.as_ref().is_some_and(|shared| {
+                    shared.tests.iter().any(|tr| {
+                        normalize_rel_path(&tr.file_path) == m.file_path
+                            && !tr.call_monitoring_skipped
+                    })
+                })
+        });
+        if has_stale_prior {
+            let persisted_py_ver = probed_py_ver
+                .get_or_insert_with(|| {
+                    resolve_python_version_for_trace(
+                        &project_root,
+                        &run_cfg.python_exe,
+                        runtime_fp_opt.as_ref(),
+                    )
+                })
+                .clone();
+            let merged_list = merge_traces_for_export(
+                Some(&dynamic_idx),
+                &untraced_tainted_markers,
+                &project_root,
+                &executed_full_files,
+                false,
+            );
+            let local_backend = merged_traces_backend(Some(&dynamic_idx), &merged_list, None);
+            let _ = write_trace_file(
+                &persisted_trace_path,
+                &merged_list,
+                report.wall_ms as f64,
+                &persisted_py_ver,
+                local_backend,
+                TraceDestination::Worktree("unverified"),
+            );
+            if shared_trace_path != persisted_trace_path {
+                let shared_merged = merge_traces_union_non_destructive(
+                    existing_shared.clone(),
+                    &untraced_tainted_markers,
+                );
+                let shared_backend = if shared_merged.iter().any(|tr| !tr.call_monitoring_skipped) {
+                    existing_shared.as_ref().map_or("", |prev| {
+                        common_trace_backend(&prev.monitoring_backend, &prev.monitoring_backend)
+                    })
+                } else {
+                    ""
+                };
+                let _ = write_trace_file(
+                    &shared_trace_path,
+                    &shared_merged,
+                    report.wall_ms as f64,
+                    &persisted_py_ver,
+                    shared_backend,
+                    TraceDestination::Shared,
+                );
             }
         }
     }
@@ -5189,9 +5326,19 @@ fn discover_test_paths_without_reread(
     )
 }
 
+#[cfg(test)]
 fn trace_graph_inputs_changed(
     existing: &DynamicTraceIndex,
     report: &RunReport,
+    merged_count: usize,
+    backend: &str,
+) -> bool {
+    trace_graph_inputs_changed_for_traces(existing, &report.traces, merged_count, backend)
+}
+
+fn trace_graph_inputs_changed_for_traces(
+    existing: &DynamicTraceIndex,
+    incoming_traces: &[DynamicTestTrace],
     merged_count: usize,
     backend: &str,
 ) -> bool {
@@ -5214,7 +5361,7 @@ fn trace_graph_inputs_changed(
     {
         return true;
     }
-    for tr in &report.traces {
+    for tr in incoming_traces {
         let Some(prev) = existing.by_nodeid.get(&tr.nodeid) else {
             return true;
         };
@@ -6660,11 +6807,16 @@ fn retain_worktree_trace_records(
     shared
         .tests
         .retain(|trace| !by_nodeid.contains_key(&trace.nodeid));
-    local.monitoring_backend = match (by_nodeid.is_empty(), shared.tests.is_empty()) {
-        (true, true) => return None,
-        (true, false) => shared.monitoring_backend.clone(),
-        (false, true) => local.monitoring_backend,
-        (false, false) => {
+    if by_nodeid.is_empty() && shared.tests.is_empty() {
+        return None;
+    }
+    let local_has_full = by_nodeid.values().any(|tr| !tr.call_monitoring_skipped);
+    let shared_has_full = shared.tests.iter().any(|tr| !tr.call_monitoring_skipped);
+    local.monitoring_backend = match (local_has_full, shared_has_full) {
+        (false, false) => String::new(),
+        (false, true) => shared.monitoring_backend.clone(),
+        (true, false) => local.monitoring_backend,
+        (true, true) => {
             common_trace_backend(&local.monitoring_backend, &shared.monitoring_backend).to_owned()
         }
     };
@@ -6683,7 +6835,9 @@ fn shared_traces_backend(
     previous: Option<&DynamicTraceFile>,
     incoming_backend: &'static str,
 ) -> &'static str {
-    let Some(previous) = previous.filter(|file| !file.tests.is_empty()) else {
+    let Some(previous) =
+        previous.filter(|file| file.tests.iter().any(|tr| !tr.call_monitoring_skipped))
+    else {
         return incoming_backend;
     };
     // A shared merge retains evidence from every prior case, including cases
