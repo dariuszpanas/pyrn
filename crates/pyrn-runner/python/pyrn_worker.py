@@ -334,13 +334,21 @@ def _without_migration_call_monitoring() -> Any:
             if getattr(active, "_taint_events", 0) > before:
                 state[0] = False
         return
+    was_full_mode = getattr(active, "_monitoring_mode", "off") == "full"
+    session_blocked_fn = getattr(active, "is_session_cache_blocked", None)
+    session_blocked = bool(callable(session_blocked_fn) and session_blocked_fn())
+    tainted_capture_fn = getattr(active, "has_tainted_capture", None)
+    tainted_capture = bool(callable(tainted_capture_fn) and tainted_capture_fn())
     suspend = getattr(active, "suspend_call_monitoring", None)
     resume = getattr(active, "resume_call_monitoring", None)
     if callable(suspend):
         suspend()
-    # If monitoring was suspended mid-item after a dynamic/static taint in a mixed cache run,
-    # do not publish an unverified SQLite template that a cacheable test could later clone.
-    state = [not getattr(active, "_item_suspended", False)]
+    # In a non-cache-blocked mixed session, do not publish an unverified SQLite template from
+    # an already-tainted or mid-item-suspended capture that a clean sibling test could later clone.
+    suppress_snapshot = not session_blocked and (
+        getattr(active, "_item_suspended", False) or (was_full_mode and tainted_capture)
+    )
+    state = [not suppress_snapshot]
     try:
         yield state
     finally:
@@ -742,6 +750,13 @@ def main() -> int:
                 if active_tr is not None and token is not None:
                     active_tr.end_fixture_setup(fixturedef, token)
 
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_runtest_teardown(self, item: Any) -> None:
+            active_tr = _TRACE._ACTIVE_TRACER
+            merge_active = getattr(active_tr, "merge_active_fixture_defs", None)
+            if callable(merge_active):
+                merge_active(item)
+
     fixture_trace_plugin = _FixtureTracePlugin()
 
     class _NoCoverHook:
@@ -776,6 +791,8 @@ def main() -> int:
     def run_uid_fixture() -> str:
         nonlocal uid_requested
         uid_requested = True
+        if tracer is not None:
+            tracer._session_finalization_required = True
         if not testrun_uid:  # Standalone worker using the legacy protocol.
             import uuid
             return uuid.uuid4().hex
@@ -812,6 +829,8 @@ def main() -> int:
             def _observe_use(self) -> None:
                 nonlocal cache_used
                 cache_used = True
+                if tracer is not None:
+                    tracer._session_finalization_required = True
                 active = _TRACE._ACTIVE_TRACER
                 if active is not None:
                     _TRACE._record_audit_taint(
@@ -956,19 +975,31 @@ def main() -> int:
     def _record_session_finalization_requirement() -> None:
         nonlocal finalize_cov_on_shutdown
         trusted_pytest_dir, trusted_site_dirs = _get_trusted_dirs()
-        if (
+        required = bool(
             uid_requested
             or cache_used
             or py_config.getoption("stepwise", default=False)
             or _session._requires_session_finalization(
                 py_config, trusted_pytest_dir, trusted_site_dirs, root_str, root_lower,
             )
-        ):
+        )
+        if tracer is not None:
+            tracer._session_finalization_required = required
+        if required:
             # An apparently disabled plugin can still change session results
             # during fixture teardown. Finish the session before accepting them.
             if active_cov is not None and not continuous_cold_cov:
                 finalize_cov_on_shutdown = True
             chan.send({"event": "session_finalization_required"})
+
+    if tracer is not None:
+        _boot_trusted_pytest, _boot_trusted_site = _get_trusted_dirs()
+        tracer._session_finalization_required = bool(
+            py_config.getoption("stepwise", default=False)
+            or _session._requires_session_finalization(
+                py_config, _boot_trusted_pytest, _boot_trusted_site, root_str, root_lower,
+            )
+        )
 
     # Preserve marker/keyword expressions loaded from project addopts or extra_pytest_args
     # when per-unit commands omit explicit CLI `-m`/`-k`.
@@ -1004,6 +1035,8 @@ def main() -> int:
     def _plugin_changed() -> None:
         nonlocal saw_dynamic_plugin_register
         saw_dynamic_plugin_register = True
+        if tracer is not None:
+            tracer._dynamic_plugin_registered = True
         if (trace_for_seed_only and trace_enabled and tracer is not None
                 and _TRACE._ACTIVE_TRACER is tracer):
             # A restored plugin cannot undo the veto. Tell the supervisor
@@ -1222,6 +1255,12 @@ def main() -> int:
                 worker_had_failures = False
                 worker_had_collect_errors = False
                 finalize_cov_on_shutdown = False
+                if tracer is not None:
+                    tracer._session_finalization_required = bool(
+                        uid_requested
+                        or cache_used
+                        or py_config.getoption("stepwise", default=False)
+                    )
                 chan.send({
                     "event": "invalidated",
                     "worker_id": worker_id,
@@ -1716,6 +1755,8 @@ def main() -> int:
                     raw_item_files.add(rel_it)
 
             dynamic_plugin_registered = _has_dynamic_plugin_registered()
+            if dynamic_plugin_registered and tracer is not None:
+                tracer._dynamic_plugin_registered = True
             if dynamic_plugin_registered and trace_for_seed_only and trace_enabled:
                 _plugin_changed()
             raw_hashseed = os.environ.get("PYTHONHASHSEED", "").strip()

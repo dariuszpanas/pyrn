@@ -319,6 +319,20 @@ def arrive(name):
                     .any(|t| t.nodeid.ends_with("::test_19"))
             );
             assert!(!report.trace_symbols_verified);
+        } else if mode == "tia" {
+            // Without explicit `--trace`/`--trace-out`, `--tia --cache` arms tracing only for
+            // CAS seeding, so a session-wide plugin veto stops seed tracing cleanly while
+            // preserving the non-reordered TIA wave order.
+            assert!(
+                !report
+                    .traces
+                    .iter()
+                    .any(|t| t.nodeid.ends_with("::test_register")),
+                "registering test must stop seed tracing under --tia --cache: {:?}",
+                report.traces
+            );
+            assert!(report.traces.len() < 43, "{:?}", report.traces.len());
+            assert!(!report.trace_symbols_verified);
         } else {
             assert_eq!(report.traces.len(), 43);
         }

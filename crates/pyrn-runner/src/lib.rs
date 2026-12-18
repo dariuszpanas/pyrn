@@ -2448,6 +2448,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
     let mut item_permits = BTreeMap::new();
     let mut discarded_item_evidence = false;
     let mut untraced_permanently_tainted_files: BTreeSet<String> = BTreeSet::new();
+    let mut session_veto_can_stop_trace = false;
     // 4. Execute ONLY files with uncached or potentially non-static tests (skipping workers
     //    completely when 100% of selected files are provably cached!).
     let emit_ndjson_after = run_cfg.ndjson;
@@ -2569,15 +2570,10 @@ pub async fn execute_unified_run_with_empty_exit_code(
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         });
-        let trace_for_seed_only = cas_opt.is_some()
-            && !use_daemon
-            && !run_cfg.trace
-            && !opts.tia
-            && opts.trace_out.is_none()
-            && cached_count == 0
-            && empty_cached_count == 0;
         let cache_only_no_explicit_trace =
             cas_opt.is_some() && !use_daemon && !run_cfg.trace && opts.trace_out.is_none();
+        let stop_trace_on_session_veto =
+            cache_only_no_explicit_trace && cached_count == 0 && empty_cached_count == 0;
         let has_empty_candidate = has_empty_collection_candidate(&graph, &exec_cfg);
         let permanently_tainted_files =
             if cache_only_no_explicit_trace && !run_cfg.collect_only && opts.trace_in.is_none() {
@@ -2598,7 +2594,10 @@ pub async fn execute_unified_run_with_empty_exit_code(
             && !has_empty_candidate;
         // An existing trace may carry stronger backend guarantees, and a
         // pure collection candidate can still seed a verified empty result.
-        let skip_seed_trace = trace_for_seed_only
+        // Keep `&& !opts.tia` here so 100%-tainted `--tia --cache` runs without a
+        // session veto still emit repo-only traces via `\0skip-call-monitoring:v1`.
+        let skip_seed_trace = stop_trace_on_session_veto
+            && !opts.tia
             && !run_cfg.collect_only
             && opts.trace_in.is_none()
             && all_remaining_permanently_tainted;
@@ -2686,11 +2685,13 @@ pub async fn execute_unified_run_with_empty_exit_code(
             streamed_live_ndjson = streamed;
             r
         } else {
+            let trace_for_seed_only = stop_trace_on_session_veto
+                && item_permits.values().all(|permit| permit == "capture");
+            session_veto_can_stop_trace |= trace_for_seed_only;
             let cache = supervisor::ColdCache {
                 item_checks: (!item_permits.is_empty()).then_some(&item_permits),
                 seed_sources: Some(&tree),
-                trace_for_seed_only: trace_for_seed_only
-                    && item_permits.values().all(|permit| permit == "capture"),
+                trace_for_seed_only,
                 untraced_tainted_files: (cache_only_no_explicit_trace
                     && !opts.tia
                     && !skip_seed_trace
@@ -2739,11 +2740,10 @@ pub async fn execute_unified_run_with_empty_exit_code(
                 || !rep.trace_reflect_lines_verified
                 || rep.session_finalization_required != Some(false)
                 || !rep.collection_errors.is_empty());
-        if (incomplete_checks
-            || rep.dynamic_plugin_registered
+        let pass1_session_vetoed = rep.dynamic_plugin_registered
             || rep.unverified_audit_callback
-            || rep.session_finalization_required == Some(true)
-            || daemon_rt_fp_mismatch)
+            || rep.session_finalization_required == Some(true);
+        if (incomplete_checks || pass1_session_vetoed || daemon_rt_fp_mismatch)
             && (cached_count > 0 || empty_cached_count > 0 || late_hits)
         {
             item_permits.clear();
@@ -2755,7 +2755,13 @@ pub async fn execute_unified_run_with_empty_exit_code(
             exclude_by_file.clear();
             empty_cached_by_file.clear();
             let mut fallback_cfg = exec_cfg.clone();
-            if let Some(lines) = fallback_cfg.reflect_symbol_lines.as_mut() {
+            let skip_pass2_trace = pass1_session_vetoed && cache_only_no_explicit_trace;
+            if skip_pass2_trace {
+                fallback_cfg.trace = false;
+                fallback_cfg.trace_symbols = false;
+                fallback_cfg.reflect_symbol_lines = None;
+                session_veto_can_stop_trace = true;
+            } else if let Some(lines) = fallback_cfg.reflect_symbol_lines.as_mut() {
                 lines.remove("\0item-inputs:v1");
                 lines.remove("\0skip-monitoring:v1");
                 lines.remove("\0skip-call-monitoring:v1");
@@ -2783,13 +2789,23 @@ pub async fn execute_unified_run_with_empty_exit_code(
                 verify_daemon_startup_contract(&r, daemon_startup_contract.as_ref())?;
                 r
             } else {
+                let pass2_cache = if !skip_pass2_trace && cache_only_no_explicit_trace {
+                    session_veto_can_stop_trace = true;
+                    supervisor::ColdCache {
+                        seed_sources: Some(&tree),
+                        trace_for_seed_only: true,
+                        ..supervisor::ColdCache::default()
+                    }
+                } else {
+                    supervisor::ColdCache::default()
+                };
                 supervisor::execute_cold_run_with_exclusions_and_auth_config(
                     &fallback_cfg,
                     None,
                     raw_auth_base_cfg.as_ref(),
                     auth_base_dir_arg,
                     Some(&graph),
-                    supervisor::ColdCache::default(),
+                    pass2_cache,
                 )
                 .await?
             };
@@ -3769,13 +3785,103 @@ pub async fn execute_unified_run_with_empty_exit_code(
             }
         }
     }
-    let need_fallback_local =
+    let session_veto_stopped_trace = session_veto_can_stop_trace
+        && inputs_unchanged
+        && !run_cfg.collect_only
+        && (report.unverified_audit_callback
+            || report.dynamic_plugin_registered
+            || report.session_finalization_required == Some(true));
+    let mut need_fallback_local =
         local_needs_untraced_invalidation && !persisted_local_untraced_markers;
-    let need_fallback_shared = shared_needs_untraced_invalidation
+    let mut need_fallback_shared = shared_needs_untraced_invalidation
         && !persisted_shared_untraced_markers
         && shared_trace_path != persisted_trace_path;
+    let mut fallback_markers = untraced_tainted_markers;
     if cas_opt.is_some()
-        && !untraced_tainted_markers.is_empty()
+        && session_veto_stopped_trace
+        && (!local_unskipped_prior_files.is_empty() || !shared_unskipped_prior_files.is_empty())
+    {
+        let mut stale_veto_files = BTreeSet::new();
+        for r in &report.results {
+            if r.outcome == TestOutcome::Cached
+                || scheduler::is_synthetic_teardown_nodeid(&r.nodeid)
+            {
+                continue;
+            }
+            let Some(file) = r.nodeid.split("::").next().map(normalize_rel_path) else {
+                continue;
+            };
+            let stale_in_local = local_unskipped_prior_files.contains(&file);
+            let stale_in_shared = shared_unskipped_prior_files.contains(&file);
+            if stale_in_local || stale_in_shared {
+                stale_veto_files.insert(file);
+                need_fallback_local |= stale_in_local;
+                need_fallback_shared |=
+                    stale_in_shared && shared_trace_path != persisted_trace_path;
+            }
+        }
+        for file in &executed_full_files {
+            let stale_in_local = local_unskipped_prior_files.contains(file);
+            let stale_in_shared = shared_unskipped_prior_files.contains(file);
+            if stale_in_local || stale_in_shared {
+                stale_veto_files.insert(file.clone());
+                need_fallback_local |= stale_in_local;
+                need_fallback_shared |=
+                    stale_in_shared && shared_trace_path != persisted_trace_path;
+            }
+        }
+        if !stale_veto_files.is_empty() {
+            let mut marker_nodeids: BTreeSet<String> =
+                fallback_markers.iter().map(|m| m.nodeid.clone()).collect();
+            let mut covered_files: BTreeSet<String> = fallback_markers
+                .iter()
+                .map(|m| m.file_path.clone())
+                .collect();
+            for r in &report.results {
+                if r.outcome == TestOutcome::Cached
+                    || scheduler::is_synthetic_teardown_nodeid(&r.nodeid)
+                {
+                    continue;
+                }
+                let Some(file) = r.nodeid.split("::").next().map(normalize_rel_path) else {
+                    continue;
+                };
+                if !stale_veto_files.contains(&file) {
+                    continue;
+                }
+                covered_files.insert(file.clone());
+                if marker_nodeids.insert(r.nodeid.clone()) {
+                    fallback_markers.push(DynamicTestTrace {
+                        nodeid: r.nodeid.clone(),
+                        file_path: file,
+                        outcome: r.outcome.as_str().to_owned(),
+                        duration_ms: r.total_ms,
+                        call_monitoring_skipped: true,
+                        ..DynamicTestTrace::default()
+                    });
+                }
+            }
+            for tr in dynamic_idx.by_nodeid.values() {
+                let file = normalize_rel_path(&tr.file_path);
+                if stale_veto_files.contains(&file)
+                    && !covered_files.contains(&file)
+                    && (!tr.call_monitoring_skipped || shared_unskipped_prior_files.contains(&file))
+                    && marker_nodeids.insert(tr.nodeid.clone())
+                {
+                    fallback_markers.push(DynamicTestTrace {
+                        nodeid: tr.nodeid.clone(),
+                        file_path: file,
+                        outcome: tr.outcome.clone(),
+                        duration_ms: tr.duration_ms,
+                        call_monitoring_skipped: true,
+                        ..DynamicTestTrace::default()
+                    });
+                }
+            }
+        }
+    }
+    if cas_opt.is_some()
+        && !fallback_markers.is_empty()
         && (need_fallback_local || need_fallback_shared)
     {
         let persisted_py_ver = probed_py_ver
@@ -3790,7 +3896,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
         if need_fallback_local {
             let merged_list = merge_traces_for_export(
                 Some(&dynamic_idx),
-                &untraced_tainted_markers,
+                &fallback_markers,
                 &project_root,
                 &executed_full_files,
                 false,
@@ -3808,10 +3914,31 @@ pub async fn execute_unified_run_with_empty_exit_code(
         if need_fallback_shared {
             let existing_shared = read_trace_text(&shared_trace_path)
                 .and_then(|raw| serde_json::from_str::<DynamicTraceFile>(&raw).ok());
-            let shared_merged = merge_traces_union_non_destructive(
-                existing_shared.clone(),
-                &untraced_tainted_markers,
-            );
+            let mut shared_markers = fallback_markers;
+            if session_veto_stopped_trace
+                && let Some(shared) = existing_shared.as_ref()
+            {
+                let mut seen_nodeids: BTreeSet<String> =
+                    shared_markers.iter().map(|m| m.nodeid.clone()).collect();
+                for tr in &shared.tests {
+                    let file = normalize_rel_path(&tr.file_path);
+                    if executed_full_files.contains(&file)
+                        && !tr.call_monitoring_skipped
+                        && seen_nodeids.insert(tr.nodeid.clone())
+                    {
+                        shared_markers.push(DynamicTestTrace {
+                            nodeid: tr.nodeid.clone(),
+                            file_path: file,
+                            outcome: tr.outcome.clone(),
+                            duration_ms: tr.duration_ms,
+                            call_monitoring_skipped: true,
+                            ..DynamicTestTrace::default()
+                        });
+                    }
+                }
+            }
+            let shared_merged =
+                merge_traces_union_non_destructive(existing_shared.clone(), &shared_markers);
             let shared_backend = if shared_merged.iter().any(|tr| !tr.call_monitoring_skipped) {
                 existing_shared.as_ref().map_or("", |prev| {
                     common_trace_backend(&prev.monitoring_backend, &prev.monitoring_backend)

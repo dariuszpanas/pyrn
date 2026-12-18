@@ -2355,3 +2355,1001 @@ def test_prior():
         "already-invalidated tainted test must still fail closed under mapped_only: {outcomes:?}"
     );
 }
+
+#[test]
+fn migration_call_monitoring_cases_cover_cache_blocked_clean_and_tainted_captures() {
+    let Some(python) = test_python_312() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let third_party = tmp.path().join("site_pkg");
+    write_rel(
+        &third_party,
+        "ext_mig_dep.py",
+        r#"import os
+
+def spin(n):
+    acc = 0
+    for i in range(n):
+        acc += _step(i)
+    return acc
+
+def _step(x):
+    return x + (1 if os.getenv("PYRN_MIG_CASE_UNUSED", "1") else 0)
+"#,
+    );
+    write_rel(
+        &repo,
+        "app_mig.py",
+        r#"import ext_mig_dep
+
+def invoke():
+    return ext_mig_dep.spin(10)
+"#,
+    );
+
+    let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = r#"import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+repo = Path(sys.argv[1])
+site_pkg = Path(sys.argv[2])
+sys.path.insert(0, str(repo))
+sys.path.insert(0, str(site_pkg))
+
+import pyrn_worker
+import app_mig
+import ext_mig_dep
+
+class _FakeItem:
+    def __init__(self, path, nodeid, markers=(), fixturenames=(), fixtureinfo=None):
+        self.path = path
+        self.nodeid = nodeid
+        self._markers = [SimpleNamespace(name=m) for m in markers]
+        self.fixturenames = fixturenames
+        self._obj = lambda: None
+        if fixtureinfo is not None:
+            self._fixtureinfo = fixtureinfo
+
+    def iter_markers(self):
+        return list(self._markers)
+
+trace_mod = pyrn_worker._trace_support()
+tracer = trace_mod._WorkerTracer(repo, granularity="file")
+tracer._item_dict = _FakeItem.__dict__["__dict__"]
+
+def make_item(name, markers=(), fixturenames=(), fixtureinfo=None):
+    return _FakeItem(
+        repo / "test_mig_cases.py",
+        f"test_mig_cases.py::{name}",
+        markers=markers,
+        fixturenames=fixturenames,
+        fixtureinfo=fixtureinfo,
+    )
+
+counts = {"call": 0}
+orig_call = tracer._calls.on_call
+def counted_call(code, offset, callable_obj, arg0):
+    counts["call"] += 1
+    return orig_call(code, offset, callable_obj, arg0)
+tracer._calls.on_call = counted_call
+
+def peek_call_cb(slot):
+    prev = sys.monitoring.register_callback(slot, sys.monitoring.events.CALL, None)
+    if prev is not None:
+        sys.monitoring.register_callback(slot, sys.monitoring.events.CALL, prev)
+    return prev
+
+# Case 1: Uncached run (_ACTIVE_TRACER is None) -> CALL off, allow_snapshot=True.
+trace_mod._ACTIVE_TRACER = None
+with pyrn_worker._without_migration_call_monitoring() as mig_state:
+    assert mig_state == [True], mig_state
+assert mig_state == [True], mig_state
+
+tracer.install()
+try:
+    slot = tracer.tool_id
+    assert slot is not None
+    orig_unverified = trace_mod._UNVERIFIED_AUDIT_CALLBACK
+    orig_audit_installed = trace_mod._AUDIT_HOOK_INSTALLED
+
+    # Prime CALL monitoring on ext_mig_dep.spin.
+    tracer.begin_test(make_item("test_clean"))
+    app_mig.invoke()
+    assert id(ext_mig_dep.spin.__code__) in tracer._calls.armed
+
+    # Case 3a: Clean cacheable capture -> CALL stays active, clean migration keeps allow_snapshot=True.
+    assert tracer.has_cacheable_migration_capture() is True
+    counts["call"] = 0
+    with pyrn_worker._without_migration_call_monitoring() as mig_state:
+        assert peek_call_cb(slot) is counted_call
+        ext_mig_dep.spin(10)
+        assert counts["call"] > 0
+    assert mig_state == [True], mig_state
+
+    # Case 3b: Clean cacheable capture -> taint during migration flips allow_snapshot=False.
+    with pyrn_worker._without_migration_call_monitoring() as mig_state:
+        assert peek_call_cb(slot) is counted_call
+        tracer._taint_events += 1
+    assert mig_state == [False], mig_state
+
+    # Case 3c: Child-launch-only active capture stays cacheable until a non-child taint arrives.
+    tracer.active.child_launch = SimpleNamespace(proof=None)
+    tracer.active.taint_reasons.add("dynamic:subprocess.Popen")
+    assert tracer.has_cacheable_migration_capture() is True
+    tracer.active.taint_reasons.add("dynamic:external_file_read")
+    assert tracer.has_cacheable_migration_capture() is False
+    counts["call"] = 0
+    with pyrn_worker._without_migration_call_monitoring() as mig_state:
+        assert peek_call_cb(slot) is None
+        ext_mig_dep.spin(10)
+        assert counts["call"] == 0
+    assert mig_state == [False], mig_state
+    tracer.end_test("passed")
+
+    # Case 2: Every session-level cache-block signal suspends CALL AND preserves allow_snapshot=True.
+    for blocker in (
+        "unverified_audit",
+        "no_audit_hook",
+        "untraced_imports",
+        "dynamic_plugin",
+        "session_finalization",
+    ):
+        tracer.begin_test(make_item(f"test_blocked_{blocker}"))
+        trace_mod._UNVERIFIED_AUDIT_CALLBACK = blocker == "unverified_audit"
+        trace_mod._AUDIT_HOOK_INSTALLED = blocker != "no_audit_hook"
+        tracer.untraced_imports_occurred = blocker == "untraced_imports"
+        tracer._dynamic_plugin_registered = blocker == "dynamic_plugin"
+        tracer._session_finalization_required = blocker == "session_finalization"
+        try:
+            assert tracer.is_session_cache_blocked() is True, blocker
+            assert tracer.has_cacheable_migration_capture() is False, blocker
+            counts["call"] = 0
+            with pyrn_worker._without_migration_call_monitoring() as mig_state:
+                assert peek_call_cb(slot) is None, blocker
+                ext_mig_dep.spin(10)
+                assert counts["call"] == 0, blocker
+                # Even if a migration records a taint event, a cache-blocked session keeps snapshots.
+                tracer._taint_events += 1
+            assert mig_state == [True], (blocker, mig_state)
+        finally:
+            trace_mod._UNVERIFIED_AUDIT_CALLBACK = orig_unverified
+            trace_mod._AUDIT_HOOK_INSTALLED = orig_audit_installed
+            tracer.untraced_imports_occurred = False
+            tracer._dynamic_plugin_registered = False
+            tracer._session_finalization_required = False
+            tracer.end_test("passed")
+
+    # Case 4a: Already-tainted active capture in a non-cache-blocked mixed session ->
+    # suspend CALL AND suppress template snapshot (allow_snapshot=False), and mark any
+    # enclosing session-scoped fixture so a sibling clean test cannot seed stale CAS.
+    session_fdef = SimpleNamespace(argname="django_db_setup", baseid="", scope="session")
+    tainted_item = make_item("test_01_tainted", markers=("no_cache",))
+    tracer.begin_test(tainted_item)
+    assert "marker:no_cache" in tracer.active.taint_reasons
+    assert tracer.has_cacheable_migration_capture() is False
+    tok = tracer.begin_fixture_setup(session_fdef)
+    counts["call"] = 0
+    with pyrn_worker._without_migration_call_monitoring() as mig_state:
+        assert peek_call_cb(slot) is None
+        ext_mig_dep.spin(10)
+        assert counts["call"] == 0
+    assert mig_state == [False], mig_state
+    tracer.end_fixture_setup(session_fdef, tok)
+    rec_tainted = tracer.end_test("passed")
+    assert rec_tainted.get("call_monitoring_skipped") is True, rec_tainted
+
+    # Clean sibling item reusing that cached session fixture must inherit call_monitoring_skipped.
+    clean_sibling = make_item(
+        "test_02_clean",
+        fixturenames=("django_db_setup",),
+        fixtureinfo=SimpleNamespace(name2fixturedefs={"django_db_setup": [session_fdef]}),
+    )
+    clean_sibling.path = repo / "test_sibling.py"
+    clean_sibling.nodeid = "test_sibling.py::test_02_clean"
+    tracer.begin_test(clean_sibling)
+    rec_sibling = tracer.end_test("passed")
+    assert rec_sibling.get("call_monitoring_skipped") is True, rec_sibling
+
+    # Case 4b: File-level accumulated taint in granularity="file" also suspends CALL + snapshot.
+    tracer.begin_test(make_item("test_file_taint_accum"))
+    tracer.file_taint_accum.add("dynamic:external_file_read")
+    assert tracer.has_cacheable_migration_capture() is False
+    with pyrn_worker._without_migration_call_monitoring() as mig_state:
+        assert peek_call_cb(slot) is None
+    assert mig_state == [False], mig_state
+    tracer.end_test("passed")
+finally:
+    tracer.uninstall()
+"#;
+    let output = Command::new(&python)
+        .current_dir(crate_dir.join("python"))
+        .args(["-B", "-c", script])
+        .arg(&repo)
+        .arg(&third_party)
+        .output()
+        .expect("run python migration capture cases test");
+    assert!(
+        output.status.success(),
+        "python migration cases test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn cache_blocked_tia_cache_django_suspends_migration_call_keeps_templates_and_stops_peer_trace()
+ {
+    let Some(python) = django_python_312() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let external_note = tmp.path().join("external_mig_note.txt");
+    fs::write(&external_note, "ext-v1\n").expect("write external note");
+
+    write_rel(
+        &repo,
+        "pytest.ini",
+        "[pytest]\nDJANGO_SETTINGS_MODULE = settings\n",
+    );
+    write_rel(
+        &repo,
+        "settings.py",
+        r#"SECRET_KEY = "test-secret-key"
+USE_TZ = True
+INSTALLED_APPS = ["shop"]
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": ":memory:",
+    }
+}
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+"#,
+    );
+    write_rel(&repo, "shop/__init__.py", "");
+    write_rel(
+        &repo,
+        "shop/models.py",
+        r#"from django.db import models
+
+class Item(models.Model):
+    title = models.CharField(max_length=128)
+
+    class Meta:
+        app_label = "shop"
+"#,
+    );
+    write_rel(&repo, "shop/migrations/__init__.py", "");
+    write_rel(
+        &repo,
+        "shop/migrations/0001_initial.py",
+        &format!(
+            r#"import os
+import sys
+from django.db import migrations, models
+
+EXTERNAL_NOTE = {note:?}
+
+def _peek_cb(slot, event):
+    prev = sys.monitoring.register_callback(slot, event, None)
+    if prev is not None:
+        sys.monitoring.register_callback(slot, event, prev)
+    return prev
+
+def _run_seed(apps, schema_editor):
+    slots = [i for i in range(6) if sys.monitoring.get_tool(i) == "pyrn-worker-tia"]
+    if slots:
+        slot = slots[0]
+        ev = sys.monitoring.events
+        call_cb = _peek_cb(slot, ev.CALL)
+        ret_cb = _peek_cb(slot, ev.PY_RETURN)
+        res_cb = _peek_cb(slot, ev.PY_RESUME)
+        state = f"call={{call_cb is not None}},ret={{ret_cb is not None}},res={{res_cb is not None}}"
+    else:
+        state = "tool=none"
+    expected = os.environ.get("PYRN_EXPECT_MIG_STATE")
+    if expected is not None:
+        assert state == expected, f"expected {{expected!r}} during migration, got {{state!r}}"
+    # Reading a file outside the repo records a migration taint event whenever tracing is active.
+    with open(EXTERNAL_NOTE, encoding="utf-8") as fh:
+        note = fh.read().strip()
+    with schema_editor.connection.cursor() as cur:
+        cur.execute("INSERT INTO shop_item (title) VALUES (%s)", [f"{{note}}:{{state}}"])
+
+class Migration(migrations.Migration):
+    initial = True
+    dependencies = []
+    operations = [
+        migrations.CreateModel(
+            name="Item",
+            fields=[
+                ("id", models.BigAutoField(auto_created=True, primary_key=True, serialize=False)),
+                ("title", models.CharField(max_length=128)),
+            ],
+        ),
+        migrations.RunPython(_run_seed),
+    ]
+"#,
+            note = external_note.to_string_lossy()
+        ),
+    );
+    write_rel(
+        &repo,
+        "conftest.py",
+        "import sys\nsys.addaudithook(lambda event, args: None)\n",
+    );
+    for idx in 1..=4 {
+        write_rel(
+            &repo,
+            &format!("tests/test_db_{idx}.py"),
+            &format!(
+                r#"import pytest
+from shop.models import Item
+
+@pytest.mark.django_db
+def test_seeded_{idx}():
+    titles = list(Item.objects.values_list("title", flat=True))
+    assert len(titles) == 1 and titles[0].startswith("ext-v1:"), titles
+"#
+            ),
+        );
+    }
+
+    // 1. Cache-blocked `--tia --cache` with 2 workers: boot audit hook triggers `StopSeedTrace`
+    //    before unit 1 runs (`tool=none`), zero traces emitted, AND SQLite templates are saved
+    //    and reused across workers and across runs.
+    let cache_dir = tmp.path().join("cache_tia_blocked");
+    let mut tia_opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            cache_dir: Some(cache_dir.clone()),
+            workers: Some(2),
+            sqlite_template: true,
+            env_overrides: [("PYRN_EXPECT_MIG_STATE".into(), "tool=none".into())].into(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        tia: true,
+        changed_files: vec!["shop/models.py".into()],
+        ..UnifiedRunOptions::default()
+    };
+    let run1 = execute_unified_run(&tia_opts)
+        .await
+        .expect("cache-blocked tia run 1");
+    assert_eq!(run1.report.exit_code, 0, "{:?}", run1.report.results);
+    assert_eq!(run1.report.passed, 4, "{:?}", run1.report.results);
+    assert!(run1.report.unverified_audit_callback);
+    assert_eq!(run1.cache_seeded, 0);
+    assert!(
+        run1.report.traces.is_empty(),
+        "boot audit veto must stop seed tracing under --tia --cache: {:?}",
+        run1.report.traces
+    );
+    let run2 = execute_unified_run(&tia_opts)
+        .await
+        .expect("cache-blocked tia run 2");
+    assert_eq!(run2.report.exit_code, 0, "{:?}", run2.report.results);
+    assert!(
+        run2.report.db_template_hits >= 2,
+        "cache-blocked --tia --cache must preserve SQLite templates across workers/runs: {:?}",
+        run2.report
+    );
+
+    // 2. Explicit `--trace` on the same cache-blocked session keeps tracing active, yet
+    //    `has_cacheable_migration_capture()` MUST still suspend CALL during migrations AND keep
+    //    publishing/cloning SQLite templates despite migration `_taint_events`.
+    let explicit_cache = tmp.path().join("cache_tr");
+    tia_opts.run.cache_dir = Some(explicit_cache.clone());
+    tia_opts.run.trace = true;
+    tia_opts.run.env_overrides.insert(
+        "PYRN_EXPECT_MIG_STATE".into(),
+        "call=False,ret=False,res=False".into(),
+    );
+    let traced_1 = execute_unified_run(&tia_opts)
+        .await
+        .expect("explicit trace cache-blocked run 1");
+    assert_eq!(
+        traced_1.report.exit_code, 0,
+        "{:?}",
+        traced_1.report.results
+    );
+    assert_eq!(traced_1.report.traces.len(), 4);
+    let traced_2 = execute_unified_run(&tia_opts)
+        .await
+        .expect("explicit trace cache-blocked run 2");
+    assert_eq!(
+        traced_2.report.exit_code, 0,
+        "{:?}",
+        traced_2.report.results
+    );
+    assert_eq!(traced_2.report.traces.len(), 4);
+    assert!(
+        traced_2.report.db_template_hits >= 2,
+        "cache-blocked explicit --trace run must still publish & reuse SQLite templates: {:?}",
+        traced_2.report
+    );
+
+    // 3. Mid-run peer `StopSeedTrace` under `--tia --cache` (without boot veto): one worker hits
+    //    an unverified audit hook while a peer worker is mid-unit and stops peer tracing cleanly.
+    let peer_repo = tmp.path().join("peer_repo");
+    let sync_dir = tmp.path().join("peer_sync");
+    fs::create_dir_all(&sync_dir).expect("create sync dir");
+    write_rel(
+        &peer_repo,
+        "sync_helper.py",
+        &format!(
+            r#"from pathlib import Path
+from time import monotonic, sleep
+
+SYNC = Path({sync:?})
+
+def wait_for(name, timeout=15.0):
+    end = monotonic() + timeout
+    while not (SYNC / name).exists():
+        assert monotonic() < end, f"timed out waiting for {{name}}"
+        sleep(0.01)
+"#,
+            sync = sync_dir.to_string_lossy()
+        ),
+    );
+    write_rel(
+        &peer_repo,
+        "tests/test_01_veto.py",
+        r#"import sys
+from sync_helper import SYNC, wait_for
+
+def test_register_audit_hook():
+    wait_for("peer_started")
+    sys.addaudithook(lambda event, args: None)
+    (SYNC / "veto_sent").touch()
+"#,
+    );
+    let mut peer_tests = String::from(
+        "from sync_helper import SYNC, wait_for\n\ndef test_00_start():\n    (SYNC / 'peer_started').touch()\n    wait_for('veto_sent')\n",
+    );
+    for i in 1..=20 {
+        peer_tests.push_str(&format!(
+            "def test_{i:02}_work():\n    import time\n    time.sleep(0.02)\n    assert {i} > 0\n"
+        ));
+    }
+    write_rel(&peer_repo, "tests/test_02_peer.py", &peer_tests);
+
+    let mut peer_opts = base_options(tmp.path(), &peer_repo, &python);
+    peer_opts.run.cache_dir = Some(tmp.path().join("cache_peer_tia"));
+    peer_opts.run.workers = Some(2);
+    peer_opts.run.shard_heavy = false;
+    peer_opts.cache = true;
+    peer_opts.tia = true;
+    peer_opts.changed_files = vec!["sync_helper.py".into()];
+    let peer_run = execute_unified_run(&peer_opts)
+        .await
+        .expect("peer stop_seed_trace under --tia --cache");
+    assert_eq!(
+        peer_run.report.exit_code, 0,
+        "{:?}",
+        peer_run.report.results
+    );
+    assert_eq!(peer_run.report.passed, 22, "{:?}", peer_run.report.results);
+    assert!(peer_run.report.unverified_audit_callback);
+    assert_eq!(peer_run.cache_seeded, 0);
+    assert!(
+        !peer_run
+            .report
+            .traces
+            .iter()
+            .any(|t| t.nodeid.ends_with("::test_20_work")),
+        "peer worker must stop seed tracing mid-unit after StopSeedTrace under --tia --cache: {:?}",
+        peer_run.report.traces
+    );
+    assert!(!peer_run.report.trace_symbols_verified);
+}
+
+#[tokio::test]
+async fn mixed_django_tainted_first_suspends_migration_call_without_publishing_unverified_template()
+{
+    let Some(python) = django_python_312() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    // Place the helper under `<repo>/.venv/site-packages` (benign external prefix) so importing
+    // it emits zero audit taint; ONLY CALL-based metadata-probe tracking catches `os.path.exists`.
+    let third_party = repo.join(".venv").join("site-packages");
+    let flag_path = tmp.path().join("mixed_external_flag.txt");
+
+    write_rel(
+        &third_party,
+        "mixed_probe_pkg.py",
+        &format!(
+            r#"import os
+
+FLAG_PATH = {flag:?}
+
+def choose_title():
+    if os.path.exists(FLAG_PATH):
+        return f"flag-present-{{os.stat(FLAG_PATH).st_size}}"
+    return "flag-absent"
+"#,
+            flag = flag_path.to_string_lossy()
+        ),
+    );
+    write_rel(
+        &repo,
+        "pytest.ini",
+        "[pytest]\nDJANGO_SETTINGS_MODULE = settings\nmarkers =\n    no_cache: disable cache\n",
+    );
+    write_rel(
+        &repo,
+        "settings.py",
+        r#"SECRET_KEY = "test-secret-key"
+USE_TZ = True
+INSTALLED_APPS = ["shop"]
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": ":memory:",
+    }
+}
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+"#,
+    );
+    write_rel(&repo, "shop/__init__.py", "");
+    write_rel(
+        &repo,
+        "shop/models.py",
+        r#"from django.db import models
+
+class Item(models.Model):
+    title = models.CharField(max_length=128)
+
+    class Meta:
+        app_label = "shop"
+"#,
+    );
+    write_rel(&repo, "shop/migrations/__init__.py", "");
+    write_rel(
+        &repo,
+        "shop/migrations/0001_initial.py",
+        r#"import sys
+from django.db import migrations, models
+import mixed_probe_pkg
+
+def _peek_cb(slot, event):
+    prev = sys.monitoring.register_callback(slot, event, None)
+    if prev is not None:
+        sys.monitoring.register_callback(slot, event, prev)
+    return prev
+
+def _seed(apps, schema_editor):
+    slots = [i for i in range(6) if sys.monitoring.get_tool(i) == "pyrn-worker-tia"]
+    if slots:
+        slot = slots[0]
+        call_cb = _peek_cb(slot, sys.monitoring.events.CALL)
+        state = f"call={call_cb is not None}"
+    else:
+        state = "tool=none"
+    title = f"{mixed_probe_pkg.choose_title()}:{state}"
+    with schema_editor.connection.cursor() as cur:
+        cur.execute("INSERT INTO shop_item (title) VALUES (%s)", [title])
+
+class Migration(migrations.Migration):
+    initial = True
+    dependencies = []
+    operations = [
+        migrations.CreateModel(
+            name="Item",
+            fields=[
+                ("id", models.BigAutoField(auto_created=True, primary_key=True, serialize=False)),
+                ("title", models.CharField(max_length=128)),
+            ],
+        ),
+        migrations.RunPython(_seed),
+    ]
+"#,
+    );
+    // Tainted test runs BEFORE clean sibling in the same file (creating django_db_setup).
+    write_rel(
+        &repo,
+        "tests/test_mixed_db.py",
+        r#"import pytest
+from shop.models import Item
+
+@pytest.mark.no_cache
+@pytest.mark.django_db
+def test_01_tainted_builds_db():
+    titles = list(Item.objects.values_list("title", flat=True))
+    assert titles == ["flag-absent:call=False"], titles
+
+@pytest.mark.django_db
+def test_02_clean_sibling():
+    titles = list(Item.objects.values_list("title", flat=True))
+    assert len(titles) == 1 and titles[0].startswith("flag-absent:"), titles
+"#,
+    );
+    // Clean test in a separate file would clone a SQLite template if test_01 published one!
+    write_rel(
+        &repo,
+        "tests/test_z_clean.py",
+        r#"import pytest
+from shop.models import Item
+
+@pytest.mark.django_db
+def test_clean_other_file():
+    titles = list(Item.objects.values_list("title", flat=True))
+    assert titles == ["flag-absent:call=True"], titles
+"#,
+    );
+
+    let cache_dir = tmp.path().join("cache");
+    let make_opts = |target: Option<&str>| {
+        let mut opts = UnifiedRunOptions {
+            run: RunConfig {
+                project_root: repo.clone(),
+                python_exe: python.clone(),
+                cache_dir: Some(cache_dir.clone()),
+                workers: Some(1),
+                sqlite_template: true,
+                targets: target.map(|t| vec![t.to_owned()]).unwrap_or_default(),
+                env_overrides: [(
+                    "PYTHONPATH".into(),
+                    third_party.to_string_lossy().into_owned(),
+                )]
+                .into(),
+                ..RunConfig::default()
+            },
+            cache: true,
+            ..UnifiedRunOptions::default()
+        };
+        opts.tia = target.is_some();
+        if let Some(t) = target {
+            opts.changed_files = vec![t.to_owned()];
+        }
+        opts
+    };
+
+    // Run 1: execute `tests/test_mixed_db.py` first (`test_01_tainted_builds_db` runs migration
+    // with CALL suspended, MUST suppress SQLite template publication AND mark the session
+    // fixture `call_monitoring_skipped` so `test_02_clean_sibling` never seeds stale CAS).
+    let run1 = execute_unified_run(&make_opts(Some("tests/test_mixed_db.py")))
+        .await
+        .expect("mixed db run 1");
+    assert_eq!(run1.report.exit_code, 0, "{:?}", run1.report.results);
+    assert_eq!(run1.report.passed, 2, "{:?}", run1.report.results);
+    assert_eq!(
+        run1.cache_seeded, 0,
+        "clean sibling sharing unobserved migration fixture must not seed CAS: {:?}",
+        run1.report.traces
+    );
+    let sib_trace = run1
+        .report
+        .traces
+        .iter()
+        .find(|t| t.nodeid == "tests/test_mixed_db.py::test_02_clean_sibling")
+        .expect("sibling trace");
+    assert!(sib_trace.call_monitoring_skipped, "{sib_trace:?}");
+
+    // Run 2: execute `tests/test_z_clean.py`: MUST NOT hit a template clone from Run 1, MUST run
+    // migration with `call=True`, detect the third-party `os.path.exists()` probe, and refuse CAS.
+    let run2 = execute_unified_run(&make_opts(Some("tests/test_z_clean.py")))
+        .await
+        .expect("clean db run 2");
+    assert_eq!(
+        run2.report.exit_code, 0,
+        "results={:?}\ntraces={:?}",
+        run2.report.results, run2.report.traces
+    );
+    assert_eq!(
+        run2.report.db_template_hits, 0,
+        "already-tainted mixed capture must not publish a SQLite template for clean tests: {:?}",
+        run2.report
+    );
+    assert_eq!(run2.cache_seeded, 0, "{:?}", run2.report.traces);
+    let clean_tr = run2
+        .report
+        .traces
+        .iter()
+        .find(|t| t.nodeid == "tests/test_z_clean.py::test_clean_other_file")
+        .expect("clean trace");
+    assert!(
+        clean_tr
+            .taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:external_file_read"),
+        "clean test must still observe third-party migration probe: {clean_tr:?}"
+    );
+
+    // Run 3: external flag appears -> full `--cache` run must re-execute ALL tests and fail.
+    fs::write(&flag_path, "changed").expect("write external flag");
+    let run3 = execute_unified_run(&make_opts(None))
+        .await
+        .expect("post-flag run 3");
+    assert_eq!(run3.report.tests_cached, 0, "{:?}", run3.report.results);
+    assert_eq!(run3.report.failed, 3, "{:?}", run3.report.results);
+}
+
+#[tokio::test]
+async fn session_veto_stop_trace_and_pass2_fallback_invalidate_stale_traces_for_tia_mapped_only() {
+    let Some(python) = test_python_312() else {
+        return;
+    };
+
+    for mode in ["tia_cache_stop_trace", "pass2_fallback_session_veto"] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let third_party = tmp.path().join("ext_site");
+        let pass2_marker = tmp.path().join("pass1_ran.marker");
+
+        write_rel(
+            &third_party,
+            "ext_dep_veto.py",
+            r#"import os
+
+def read_text(rel_path):
+    with open(rel_path, "r", encoding="utf-8") as fh:
+        return fh.read().strip()
+
+def probe_size(rel_path):
+    if not os.path.exists(rel_path):
+        return -1
+    return os.stat(rel_path).st_size
+"#,
+        );
+        write_rel(
+            &repo,
+            "pyrn.toml",
+            "unknown_path_policy = \"mapped_only\"\n",
+        );
+        write_rel(&repo, "asset_a.txt", "a1\n");
+        write_rel(&repo, "asset_b.txt", "b1\n");
+        write_rel(
+            &repo,
+            "test_other.py",
+            r#"def test_reads_both():
+    assert open("asset_a.txt").read().strip() == "a1"
+    assert open("asset_b.txt").read().strip() == "b1"
+"#,
+        );
+        write_rel(
+            &repo,
+            "test_clean.py",
+            "def test_pure():\n    assert 2 + 2 == 4\n",
+        );
+        write_rel(
+            &repo,
+            "test_b_target.py",
+            r#"import ext_dep_veto
+
+def test_dynamic_asset():
+    assert ext_dep_veto.read_text("asset_a.txt") == "a1"
+"#,
+        );
+
+        let cache_dir = tmp.path().join("cache");
+        let make_opts = || {
+            let mut opts = base_options(tmp.path(), &repo, &python);
+            opts.run.cache_dir = Some(cache_dir.clone());
+            opts.run.tier = ConfidenceTier::StrictImpacted;
+            opts.run.env_overrides.insert(
+                "PYTHONPATH".into(),
+                third_party.to_string_lossy().into_owned(),
+            );
+            opts.cache = true;
+            opts
+        };
+
+        // Run 1: full `--trace --cache` seeds CAS and persists full traces
+        // (`call_monitoring_skipped = false`) recording ONLY `asset_a.txt` for `test_b_target.py`.
+        let mut run1_opts = make_opts();
+        run1_opts.run.trace = true;
+        let run1 = execute_unified_run(&run1_opts).await.expect("run 1");
+        assert_eq!(
+            run1.report.exit_code, 0,
+            "{mode}: {:?}",
+            run1.report.results
+        );
+        assert_eq!(run1.cache_seeded, 3, "{mode}: {:?}", run1.report.traces);
+        let r1_tr = run1
+            .report
+            .traces
+            .iter()
+            .find(|t| t.nodeid == "test_b_target.py::test_dynamic_asset")
+            .expect("initial full trace");
+        assert!(!r1_tr.call_monitoring_skipped, "{mode}: {r1_tr:?}");
+
+        // Edit `test_b_target.py` to switch to a third-party metadata probe on `asset_b.txt`
+        // and introduce a session veto.
+        if mode == "tia_cache_stop_trace" {
+            write_rel(
+                &repo,
+                "test_a_veto.py",
+                "import sys\n\ndef test_veto():\n    sys.addaudithook(lambda event, args: None)\n",
+            );
+            write_rel(
+                &repo,
+                "test_b_target.py",
+                r#"import os
+import sys
+import ext_dep_veto
+
+def test_dynamic_asset():
+    if os.environ.get("PYRN_EXPECT_UNTRACED") == "1":
+        assert not any(sys.monitoring.get_tool(i) == "pyrn-worker-tia" for i in range(6))
+    assert ext_dep_veto.probe_size("asset_b.txt") == 3
+"#,
+            );
+            let mut run2_opts = make_opts();
+            run2_opts.tia = true;
+            run2_opts.changed_files = vec!["test_a_veto.py".into(), "test_b_target.py".into()];
+            run2_opts
+                .run
+                .env_overrides
+                .insert("PYRN_EXPECT_UNTRACED".into(), "1".into());
+            let run2 = execute_unified_run(&run2_opts)
+                .await
+                .expect("run 2 tia_cache_stop_trace");
+            assert_eq!(
+                run2.report.exit_code, 0,
+                "{mode}: {:?}",
+                run2.report.results
+            );
+            assert!(run2.report.unverified_audit_callback);
+            assert!(
+                !run2
+                    .report
+                    .traces
+                    .iter()
+                    .any(|t| t.file_path == "test_b_target.py"),
+                "{mode}: StopSeedTrace must skip tracing test_b_target.py: {:?}",
+                run2.report.traces
+            );
+        } else {
+            // Pass 1 has warm CAS hits (`test_clean.py` + `test_other.py`), runs `test_b_target.py`,
+            // hits a dynamic plugin veto, and falls back to Pass 2 WITHOUT re-arming tracing.
+            write_rel(
+                &repo,
+                "test_b_target.py",
+                &format!(
+                    r#"import os
+import sys
+from pathlib import Path
+import ext_dep_veto
+
+MARKER = Path({marker:?})
+
+def test_dynamic_asset(pytestconfig):
+    has_tool = any(sys.monitoring.get_tool(i) == "pyrn-worker-tia" for i in range(6))
+    if not MARKER.exists():
+        MARKER.write_text("pass1", encoding="utf-8")
+        pytestconfig.pluginmanager.register(object(), "late_pass1_veto")
+    elif os.environ.get("PYRN_EXPECT_PASS2_UNTRACED") == "1":
+        assert not has_tool, "Pass 2 fallback after session veto must not re-arm tracing"
+    assert ext_dep_veto.probe_size("asset_b.txt") == 3
+"#,
+                    marker = pass2_marker.to_string_lossy()
+                ),
+            );
+            let mut run2_opts = make_opts();
+            run2_opts.tia = true;
+            run2_opts.changed_files = vec![
+                "test_clean.py".into(),
+                "test_other.py".into(),
+                "test_b_target.py".into(),
+            ];
+            run2_opts
+                .run
+                .env_overrides
+                .insert("PYRN_EXPECT_PASS2_UNTRACED".into(), "1".into());
+            let run2 = execute_unified_run(&run2_opts)
+                .await
+                .expect("run 2 pass2_fallback_session_veto");
+            assert_eq!(
+                run2.report.exit_code, 0,
+                "{mode}: {:?}",
+                run2.report.results
+            );
+            assert!(run2.report.dynamic_plugin_registered);
+            assert_eq!(run2.report.tests_cached, 0);
+            assert!(
+                run2.report.traces.is_empty(),
+                "{mode}: Pass 2 fallback after session veto must skip tracing: {:?}",
+                run2.report.traces
+            );
+            assert!(pass2_marker.is_file(), "{mode}: expected Pass 1 marker");
+        }
+
+        // Verify persisted traces invalidated `test_b_target.py` (`call_monitoring_skipped = true`)
+        // while keeping unexecuted `test_clean.py` intact in `tia_cache_stop_trace`.
+        let mut trace_files = Vec::new();
+        let mut stack = vec![cache_dir.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(dir).expect("read cache dir").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.file_name().and_then(|n| n.to_str()) == Some("dynamic_traces.json") {
+                    trace_files.push(path);
+                }
+            }
+        }
+        assert!(
+            !trace_files.is_empty(),
+            "{mode}: missing dynamic_traces.json"
+        );
+        let mut persisted_idx = DynamicTraceIndex::default();
+        for tf in &trace_files {
+            let raw = fs::read_to_string(tf).expect("read persisted trace");
+            let file: pyrn_core::DynamicTraceFile =
+                serde_json::from_str(&raw).expect("parse persisted trace");
+            persisted_idx.merge(file);
+        }
+        let persisted_b = persisted_idx
+            .by_test_file
+            .get("test_b_target.py")
+            .expect("persisted marker for test_b_target.py");
+        assert!(
+            persisted_b.call_monitoring_skipped,
+            "{mode}: stale prior trace for test_b_target.py must be invalidated: {persisted_b:?}"
+        );
+        if mode == "tia_cache_stop_trace" {
+            let persisted_clean = persisted_idx
+                .by_test_file
+                .get("test_clean.py")
+                .expect("unexecuted test_clean.py trace preserved");
+            assert!(
+                !persisted_clean.call_monitoring_skipped,
+                "{mode}: unexecuted clean file must keep its verified trace: {persisted_clean:?}"
+            );
+        }
+
+        // Snapshot base tree, mutate `asset_b.txt`, and verify BOTH snapshot `plan_python_tests`
+        // AND live `--tia --cache --changed-files asset_b.txt` under `mapped_only` select & fail
+        // `test_b_target.py` (zero false-green TIA!).
+        let base_tree = InMemoryTree::load_from_fs(&repo).expect("load base tree");
+        write_rel(&repo, "asset_b.txt", "b2-longer\n");
+        let cand_tree = InMemoryTree::load_from_fs(&repo).expect("load candidate tree");
+        let plan = plan_python_tests(
+            Some(&base_tree),
+            &cand_tree,
+            Some(&persisted_idx),
+            &PlanOptions {
+                tier: ConfidenceTier::StrictImpacted,
+                ..PlanOptions::default()
+            },
+        );
+        assert!(
+            plan.selected_files.iter().any(|f| f == "test_b_target.py"),
+            "{mode}: plan_python_tests must fail closed for invalidated test_b_target.py: {:?}",
+            plan.selected_files
+        );
+
+        let mut run3_opts = make_opts();
+        run3_opts.tia = true;
+        run3_opts.changed_files = vec!["asset_b.txt".into()];
+        let run3 = execute_unified_run(&run3_opts)
+            .await
+            .expect("run 3 tia mapped_only");
+        assert_ne!(
+            run3.report.exit_code, 0,
+            "{mode}: live --tia --cache must catch changed asset_b.txt: {:?}",
+            run3.report.results
+        );
+        let outcomes: BTreeMap<_, _> = run3
+            .report
+            .results
+            .iter()
+            .map(|r| (r.nodeid.as_str(), r.outcome))
+            .collect();
+        assert_eq!(
+            outcomes
+                .get("test_b_target.py::test_dynamic_asset")
+                .copied(),
+            Some(TestOutcome::Failed),
+            "{mode}: test_b_target.py must run and fail on asset_b.txt change: {outcomes:?}"
+        );
+    }
+}

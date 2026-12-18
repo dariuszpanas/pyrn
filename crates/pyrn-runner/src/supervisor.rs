@@ -5108,8 +5108,8 @@ async fn run_worker_loop(
 
         // The flags only transition to true. Once any is set the
         // unified runner cannot store any results from this invocation.
-        // Finish every test and every hook. A requested trace, a possible
-        // cache hit or an impact run always retains full observation.
+        // Finish every test and every hook. A requested trace or a possible
+        // cache hit always retains full observation.
         if trace
             && trace_for_seed_only
             && (dynamic_plugin_flag.load(Ordering::Acquire)

@@ -527,6 +527,7 @@ _CHILD_LAUNCHER = "d1b0c43e06d4a92e52f2f9997d64b56bf47ed6a0991350ba2b434dedcf467
 _CHILD_EVENTS = frozenset((
     "subprocess.Popen", "_winapi.CreateProcess", "_posixsubprocess.fork_exec", "os.posix_spawn",
 ))
+_CHILD_LAUNCH_TAINTS = frozenset(f"dynamic:{ev}" for ev in _CHILD_EVENTS)
 
 
 def _literal_child_parent(tracer, cap, caller, mode, argv):
@@ -1945,8 +1946,11 @@ class _WorkerTracer:
                         self._fixture_sources.add(provider)
         self._fixture_capture_stack: list[dict[str, set[str]]] = []
         self._cached_fixture_caps: dict[Any, dict[str, set[str]]] = {}
+        self._call_skipped_fixture_frames: set[int] = set()
         self._active_item: Any = None
         self.untraced_imports_occurred: bool = False
+        self._dynamic_plugin_registered: bool = False
+        self._session_finalization_required: bool = False
         self.last_file_path: str | None = None
         self.file_py_accum: set[str] = set()
         self.file_sym_accum: set[str] = set()
@@ -2164,6 +2168,9 @@ class _WorkerTracer:
         self._sync_monitoring_mode()
 
     def suspend_call_monitoring(self) -> None:
+        if self._fixture_capture_stack and self._monitoring_mode == "full":
+            for frame in self._fixture_capture_stack:
+                self._call_skipped_fixture_frames.add(id(frame))
         self._call_suspend_depth += 1
         if self.active is not None:
             self._item_was_suspended = True
@@ -2174,14 +2181,56 @@ class _WorkerTracer:
             self._call_suspend_depth -= 1
         self._sync_monitoring_mode()
 
+    def is_session_cache_blocked(self) -> bool:
+        """Return True when session-level vetoes already prevent CAS certification."""
+        return bool(
+            _UNVERIFIED_AUDIT_CALLBACK
+            or not _AUDIT_HOOK_INSTALLED
+            or self.untraced_imports_occurred
+            or self._dynamic_plugin_registered
+            or self._session_finalization_required
+        )
+
+    def has_tainted_capture(self) -> bool:
+        """Return True when the active test or collection capture is already tainted."""
+        cap = self.active
+        if cap is not None:
+            if cap.taint_reasons and (
+                cap.child_launch is None
+                or not cap.taint_reasons.issubset(_CHILD_LAUNCH_TAINTS)
+            ):
+                return True
+            if self.granularity == "file" and self.file_taint_accum:
+                return True
+            for col in (
+                self._boot_collect_cap,
+                self._retained_collection_cap,
+                self._unit_collect_cap,
+            ):
+                if col is not None and col.taint_reasons:
+                    return True
+            return False
+        if self.collect_cap is not None:
+            if self.collect_cap.taint_reasons:
+                return True
+            for col in (self._boot_collect_cap, self._retained_collection_cap):
+                if col is not None and col.taint_reasons:
+                    return True
+        return False
+
     def has_cacheable_migration_capture(self) -> bool:
         """Return True when active full monitoring must remain intact during migrations."""
         return (
             self._monitoring_mode == "full"
             and (self.active is not None or self.collect_cap is not None)
+            and not self.is_session_cache_blocked()
+            and not self.has_tainted_capture()
         )
 
     def _suspend_active_item(self) -> None:
+        if self._fixture_capture_stack:
+            for frame in self._fixture_capture_stack:
+                self._call_skipped_fixture_frames.add(id(frame))
         self._item_suspended = True
         self._item_was_suspended = True
         self._unit_suspended_monitoring = True
@@ -2447,7 +2496,9 @@ class _WorkerTracer:
             for fk, fcap in self._cached_fixture_caps.items()
             if fcap["py"] & changed_rels
         ]:
-            self._cached_fixture_caps.pop(fk, None)
+            removed = self._cached_fixture_caps.pop(fk, None)
+            if removed is not None:
+                self._call_skipped_fixture_frames.discard(id(removed))
 
     def _record_import_code_hit(self, rel, code, is_symlink=False):
         qn = code.co_qualname
@@ -2517,9 +2568,12 @@ class _WorkerTracer:
             self._fixture_capture_stack.pop()
         elif frame in self._fixture_capture_stack:
             self._fixture_capture_stack.remove(frame)
+        frame_call_skipped = id(frame) in self._call_skipped_fixture_frames
         for outer in self._fixture_capture_stack:
             for k, vals in frame.items():
                 outer[k].update(vals)
+            if frame_call_skipped:
+                self._call_skipped_fixture_frames.add(id(outer))
         fid = id(fixturedef)
         fkey = (
             str(getattr(fixturedef, "argname", "")),
@@ -2543,15 +2597,25 @@ class _WorkerTracer:
                     self._cached_fixture_caps.pop(_fid, None)
                 if self._cached_fixture_caps.get(_fkey) is _frame:
                     self._cached_fixture_caps.pop(_fkey, None)
+                self._call_skipped_fixture_frames.discard(id(_frame))
 
             with contextlib.suppress(Exception):
                 addfin(_drop_cached)
 
-    def _merge_cached_fixtures(self, cap: _ActiveTestCapture) -> None:
+    def merge_active_fixture_defs(self, item: Any) -> None:
+        """Merge cached non-function fixtures resolved on `item` before teardown clears `_fixture_defs`."""
+        cap = self.active
+        if cap is None or item is not self._active_item or not self._cached_fixture_caps:
+            return
+        self._merge_cached_fixtures(cap)
+
+    def _merge_cached_fixtures(self, cap: _ActiveTestCapture) -> bool:
         item = self._active_item
         if item is None or not self._cached_fixture_caps:
-            return
+            return False
         seen_frames: set[int] = set()
+        merged_call_skipped = False
+        fdefs_to_check: list[Any] = []
         fnames = set(cap.fixtures)
         fnames.update(getattr(item, "fixturenames", ()))
         maps: list[Any] = []
@@ -2565,35 +2629,43 @@ class _WorkerTracer:
             a2f = getattr(req, "_arg2fixturedefs", None)
             if isinstance(a2f, dict):
                 maps.append(a2f)
+            active_fdefs = getattr(req, "_fixture_defs", None)
+            if isinstance(active_fdefs, dict):
+                fdefs_to_check.extend(active_fdefs.values())
         for mapping in maps:
             for fname in fnames:
                 fdefs = mapping.get(fname)
-                if not fdefs:
-                    continue
-                for fdef in fdefs:
-                    if getattr(fdef, "scope", "function") == "function":
-                        continue
-                    fcap = self._cached_fixture_caps.get(id(fdef))
-                    if fcap is None and getattr(fdef, "cached_result", None) is not None:
-                        fkey = (
-                            str(getattr(fdef, "argname", "")),
-                            str(getattr(fdef, "baseid", "")),
-                            str(getattr(fdef, "scope", "")),
-                        )
-                        fcap = self._cached_fixture_caps.get(fkey)
-                    if fcap is None or id(fcap) in seen_frames:
-                        continue
-                    seen_frames.add(id(fcap))
-                    cap.executed_py_files.update(fcap["py"])
-                    cap.executed_symbols.update(fcap["sym"])
-                    cap.taint_reasons.update(fcap["taint"])
-                    cap.read_assets.update(fcap["assets"])
-                    cap.listed_dirs.update(fcap["dirs"])
-                    cap.env_vars_read.update(fcap["env"])
-                    if self.granularity == "file":
-                        self.file_py_accum.update(fcap["py"])
-                        self.file_sym_accum.update(fcap["sym"])
-                        self.file_taint_accum.update(fcap["taint"])
+                if fdefs:
+                    fdefs_to_check.extend(fdefs)
+        for fdef in fdefs_to_check:
+            if getattr(fdef, "scope", "function") == "function":
+                continue
+            fcap = self._cached_fixture_caps.get(id(fdef))
+            if fcap is None and getattr(fdef, "cached_result", None) is not None:
+                fkey = (
+                    str(getattr(fdef, "argname", "")),
+                    str(getattr(fdef, "baseid", "")),
+                    str(getattr(fdef, "scope", "")),
+                )
+                fcap = self._cached_fixture_caps.get(fkey)
+            if fcap is None or id(fcap) in seen_frames:
+                continue
+            seen_frames.add(id(fcap))
+            if id(fcap) in self._call_skipped_fixture_frames:
+                merged_call_skipped = True
+            cap.executed_py_files.update(fcap["py"])
+            cap.executed_symbols.update(fcap["sym"])
+            cap.taint_reasons.update(fcap["taint"])
+            cap.read_assets.update(fcap["assets"])
+            cap.listed_dirs.update(fcap["dirs"])
+            cap.env_vars_read.update(fcap["env"])
+            if self.granularity == "file":
+                self.file_py_accum.update(fcap["py"])
+                self.file_sym_accum.update(fcap["sym"])
+                self.file_taint_accum.update(fcap["taint"])
+        if merged_call_skipped and cap is self.active:
+            self._item_was_suspended = True
+        return merged_call_skipped
 
     def _merge_collection_capture(self, cap: _ActiveTestCapture) -> None:
         """Merge boot, per-unit collection, and prior non-test import captures into `cap`."""
@@ -2721,7 +2793,7 @@ class _WorkerTracer:
         own_taints = None
         if cap.child_launch is not None:
             own_taints, cap.taint_reasons = cap.taint_reasons, set()
-        self._merge_cached_fixtures(cap)
+        was_suspended |= self._merge_cached_fixtures(cap)
         self._active_item = None
         fixture_imports = set()
         if cap.file_path in self._fixture_files and self.tool_id is not None:
