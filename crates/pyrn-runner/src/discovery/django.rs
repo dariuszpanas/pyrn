@@ -4626,4 +4626,52 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn non_django_repo_fast_path_skips_django_classification_and_keeps_hermetic() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("tests/__init__.py"), "").unwrap();
+        fs::write(
+            root.join("tests/conftest.py"),
+            concat!(
+                "import pytest\n",
+                "def _make_client():\n",
+                "    return {'ok': True}\n",
+                "client_fx = pytest.fixture(_make_client)\n",
+                "@pytest.fixture\n",
+                "def live_server():\n",
+                "    return 'http://localhost:8000'\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/base.py"),
+            concat!(
+                "class BaseModel:\n",
+                "    def test_inherited(self, live_server):\n",
+                "        assert live_server\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_pydantic_style.py"),
+            concat!(
+                "from tests.base import BaseModel\n",
+                "class TestSchema(BaseModel):\n",
+                "    def test_plain(self, client_fx):\n",
+                "        assert client_fx['ok']\n",
+            ),
+        )
+        .unwrap();
+
+        let files = discover_test_files(root, &[], None, &PyrnConfig::default()).expect("discover");
+        let f = files
+            .iter()
+            .find(|f| f.rel_path == "tests/test_pydantic_style.py")
+            .expect("discovered test file");
+        assert_eq!(f.lane, ResourceLane::Hermetic);
+        assert!(!f.has_transactional_django_db);
+    }
 }

@@ -1159,6 +1159,59 @@ def _install_sqlite_template_hook(template_path: str, stats: dict[str, Any]) -> 
     MigrateCommand._pyrn_patched = True  # type: ignore[attr-defined]
 
 
+def _install_django_flush_hooks(flush_state: dict[str, Any]) -> None:
+    """Track runtime Django DB flushes (`flush` management command and `TransactionTestCase`)."""
+    with contextlib.suppress(Exception):
+        from django.core import management
+
+        orig_call_command = getattr(management, "call_command", None)
+        if callable(orig_call_command) and not getattr(
+            orig_call_command, "_pyrn_flush_tracked", False
+        ):
+
+            def _tracked_call_command(command_name: Any, *args: Any, **options: Any) -> Any:
+                is_flush = command_name == "flush" or (
+                    getattr(type(command_name), "__module__", "")
+                    == "django.core.management.commands.flush"
+                )
+                if is_flush and flush_state.get("session_setup_depth", 0) <= 0:
+                    flush_state["flushed"] = True
+                return orig_call_command(command_name, *args, **options)
+
+            _tracked_call_command._pyrn_flush_tracked = True  # type: ignore[attr-defined]
+            management.call_command = _tracked_call_command  # type: ignore[assignment]
+
+    with contextlib.suppress(Exception):
+        from django.core.management.commands.flush import Command as FlushCommand
+
+        if not getattr(FlushCommand, "_pyrn_flush_tracked", False):
+            orig_flush_handle = FlushCommand.handle
+
+            def _tracked_flush_handle(self: Any, *args: Any, **options: Any) -> Any:
+                if flush_state.get("session_setup_depth", 0) <= 0:
+                    flush_state["flushed"] = True
+                return orig_flush_handle(self, *args, **options)
+
+            FlushCommand.handle = _tracked_flush_handle  # type: ignore[method-assign]
+            FlushCommand._pyrn_flush_tracked = True  # type: ignore[attr-defined]
+
+    with contextlib.suppress(Exception):
+        from django.test.testcases import TransactionTestCase
+
+        if not getattr(TransactionTestCase, "_pyrn_flush_tracked", False):
+            orig_fixture_teardown = TransactionTestCase._fixture_teardown
+
+            def _tracked_fixture_teardown(self: Any) -> Any:
+                # `TestCase` overrides `_fixture_teardown` and rolls back atomics without
+                # invoking `super()._fixture_teardown()` unless the DB lacks transactions,
+                # so reaching `TransactionTestCase._fixture_teardown` always signals a flush.
+                flush_state["flushed"] = True
+                return orig_fixture_teardown(self)
+
+            TransactionTestCase._fixture_teardown = _tracked_fixture_teardown  # type: ignore[method-assign]
+            TransactionTestCase._pyrn_flush_tracked = True  # type: ignore[attr-defined]
+
+
 def _reset_sqlite_from_template_if_active(template_path: str) -> None:
     """Restore only the connection and schema identity that produced a qualified snapshot."""
     try:

@@ -511,9 +511,24 @@ def main() -> int:
         "db_template_hit": False,
         "db_template_hits": 0,
     }
+    django_flush_state: dict[str, Any] = {
+        "flushed": False,
+        "session_setup_depth": 0,
+    }
+    django_flush_hooks_installed = False
+
+    def _ensure_django_flush_hooks() -> None:
+        nonlocal django_flush_hooks_installed
+        if django_flush_hooks_installed or "django" not in sys.modules:
+            return
+        django_flush_hooks_installed = True
+        with _without_active_tracer():
+            _django_support()._install_django_flush_hooks(django_flush_state)
+
     sqlite_support = _django_support() if sqlite_template_path else None
     if sqlite_support is not None:
         sqlite_support._install_sqlite_template_hook(sqlite_template_path, db_stats)
+        _ensure_django_flush_hooks()
 
     import types
 
@@ -714,18 +729,21 @@ def main() -> int:
                 if active_tr is not None
                 else None
             )
+            is_session_scope = request.scope == "session"
+            if is_session_scope:
+                django_flush_state["session_setup_depth"] += 1
             sqlite_token = (
                 sqlite_support._SQLITE_SESSION_SETUP.set(True)
-                if sqlite_support is not None and request.scope == "session"
+                if sqlite_support is not None and is_session_scope
                 else None
             )
             before_cwd = None
-            if request.scope == "session":
+            if is_session_scope:
                 with contextlib.suppress(OSError):
                     before_cwd = getcwd()
             try:
                 outcome = yield
-                if capture_boot_trace and request.scope == "session" and outcome.excinfo is None:
+                if capture_boot_trace and is_session_scope and outcome.excinfo is None:
                     patches = _state._fixture_patches(outcome.get_result(), monkeypatch_type)
                     if patches:
                         patch_key = id(fixturedef)
@@ -740,6 +758,10 @@ def main() -> int:
                             session_cwds[key] = after_cwd
                             request.addfinalizer(lambda: session_cwds.pop(key, None))
             finally:
+                if is_session_scope:
+                    django_flush_state["session_setup_depth"] = max(
+                        0, django_flush_state["session_setup_depth"] - 1
+                    )
                 if sqlite_token is not None:
                     sqlite_support._SQLITE_SESSION_SETUP.reset(sqlite_token)
                 if active_tr is not None and token is not None:
@@ -754,6 +776,12 @@ def main() -> int:
 
     fixture_trace_plugin = _FixtureTracePlugin()
 
+    def _observe_runtime_fixture_request(argname: str) -> None:
+        if argname in _session._UNAMBIGUOUS_TRANSACTIONAL_DJANGO_FIXTURES or (
+            argname == "live_server" and _session._django_runtime_active()
+        ):
+            django_flush_state["flushed"] = True
+
     try:
         import _pytest.fixtures as _pytest_fixtures
 
@@ -765,6 +793,7 @@ def main() -> int:
         ):
 
             def _tracked_get_active_fixturedef(self: Any, argname: str) -> Any:
+                _observe_runtime_fixture_request(argname)
                 fdef = _orig_get_active_fixturedef(self, argname)
                 active_tr = _TRACE._ACTIVE_TRACER
                 if active_tr is not None and active_tr._cached_fixture_caps:
@@ -773,6 +802,18 @@ def main() -> int:
 
             _tracked_get_active_fixturedef._pyrn_tracked = True  # type: ignore[attr-defined]
             _pytest_fixtures.FixtureRequest._get_active_fixturedef = _tracked_get_active_fixturedef  # type: ignore[method-assign]
+
+        _orig_getfixturevalue = getattr(_pytest_fixtures.FixtureRequest, "getfixturevalue", None)
+        if callable(_orig_getfixturevalue) and not getattr(
+            _orig_getfixturevalue, "_pyrn_tracked", False
+        ):
+
+            def _tracked_getfixturevalue(self: Any, argname: str) -> Any:
+                _observe_runtime_fixture_request(argname)
+                return _orig_getfixturevalue(self, argname)
+
+            _tracked_getfixturevalue._pyrn_tracked = True  # type: ignore[attr-defined]
+            _pytest_fixtures.FixtureRequest.getfixturevalue = _tracked_getfixturevalue  # type: ignore[method-assign]
     except Exception:
         pass
 
@@ -988,6 +1029,7 @@ def main() -> int:
             tracer.end_boot_capture()
         if restored_env_addopts:
             os.environ["PYTEST_ADDOPTS"] = orig_env_addopts  # type: ignore[assignment]
+    _ensure_django_flush_hooks()
 
     def _record_session_finalization_requirement() -> None:
         nonlocal finalize_cov_on_shutdown
@@ -1950,9 +1992,59 @@ def main() -> int:
                 )
                 if fixture_trace_plugin.check_package_scope is not None:
                     fixture_trace_plugin.check_package_scope |= inventory.package_roots
-                items = inventory.pull(chan, unit_id, first=True)
+                items = inventory.pull(
+                    chan,
+                    unit_id,
+                    first=True,
+                    flushed_django_db=django_flush_state["flushed"],
+                )
             elif shard_total > 1 and explicit_nodeids is None:
                 items = _session._select_shard(items, shard_index, shard_total, msg.get("shard_positions"))
+
+            if (
+                not collect_only
+                and django_flush_state["flushed"]
+                and items
+                and _session._items_need_unflushed_django_db(items)
+            ):
+                if tracer is not None:
+                    tracer.pause()
+                if active_cov is not None and cov_running:
+                    with contextlib.suppress(Exception):
+                        if not continuous_cold_cov:
+                            active_cov.stop()
+                            active_cov.save()
+                            cov_running = False
+                        else:
+                            _options._checkpoint_coverage_fast(active_cov)
+                worker_plugin._pending_warnings.clear()
+                worker_plugin._dropped_warnings = 0
+                reject_payload: dict[str, Any] = {
+                    "event": "unit_needs_clean_django_worker",
+                    "unit_id": unit_id,
+                    "unverified_audit_callback": _TRACE._UNVERIFIED_AUDIT_CALLBACK,
+                }
+                if inventory is not None:
+                    reject_payload["rejected_jobs"] = inventory.last_pulled_jobs
+                chan.send(reject_payload)
+                items.clear()
+                collected.clear()
+                if not full_inventory:
+                    session.items = []
+                worker_plugin._collectors_by_nodeid.clear()
+                if inventory is not None:
+                    send_completion(
+                        {
+                            "event": "unit_done",
+                            "unverified_audit_callback": _TRACE._UNVERIFIED_AUDIT_CALLBACK,
+                            "unit_id": unit_id,
+                            "db_setup_ms": 0.0,
+                            "db_template_hit": False,
+                            "db_template_hits": 0,
+                            "flushed_django_db": True,
+                        }
+                    )
+                continue
 
             unit_collected_payload: dict[str, Any] = {
                 "event": "unit_collected",
@@ -2039,6 +2131,7 @@ def main() -> int:
                     ):
                         last_maybe_cacheable_idx = j
                         break
+            _ensure_django_flush_hooks()
             try:
                 for idx, item in enumerate(items):
                     worker_executed_any_test = True
@@ -2100,6 +2193,8 @@ def main() -> int:
                             "longrepr": f"Exit: {exit_msg}" if exit_msg else "Exit",
                         }
                         aborted_by_exit = True
+                    if not closed_output and _session._item_uses_transactional_django_db(item):
+                        django_flush_state["flushed"] = True
 
                     # A skip or expected failure can mask a broken output stream
                     # just as a passing test can when capture is disabled.
@@ -2203,7 +2298,27 @@ def main() -> int:
                         # The last item already tore down this job's fixtures.
                         # Append to the execution list consumed by enumerate,
                         # without repeating collection or resetting the session.
-                        more = inventory.pull(chan, unit_id, first=False)
+                        more = inventory.pull(
+                            chan,
+                            unit_id,
+                            first=False,
+                            flushed_django_db=django_flush_state["flushed"],
+                        )
+                        if (
+                            django_flush_state["flushed"]
+                            and more
+                            and _session._items_need_unflushed_django_db(more)
+                        ):
+                            chan.send(
+                                {
+                                    "event": "unit_needs_clean_django_worker",
+                                    "unit_id": unit_id,
+                                    "rejected_jobs": inventory.last_pulled_jobs,
+                                    "unverified_audit_callback": _TRACE._UNVERIFIED_AUDIT_CALLBACK,
+                                }
+                            )
+                            inventory.final = True
+                            break
                         chan.send({
                             "event": "unit_collected",
                             "unit_id": unit_id,
@@ -2319,6 +2434,8 @@ def main() -> int:
                 done_payload["untraced_monitoring_suspended"] = True
             if _has_dynamic_plugin_registered():
                 done_payload["dynamic_plugin_registered"] = True
+            if django_flush_state["flushed"]:
+                done_payload["flushed_django_db"] = True
             send_completion(done_payload)
     finally:
         if tracer is not None:

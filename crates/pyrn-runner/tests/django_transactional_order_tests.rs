@@ -1,7 +1,9 @@
-//! End-to-end integration tests for issue #610: ordering transactional Django DB
+//! End-to-end integration tests for issues #610 and #617: ordering transactional Django DB
 //! units (`@pytest.mark.django_db(transaction=True)`, `transactional_db`, etc.)
-//! after ordinary `django_db` units and recycling workers if an ordinary Django DB
-//! unit ever follows a transactional unit (`--ff`, retries, warm daemon reuse).
+//! after ordinary `django_db` units, avoiding worker recycles between consecutive
+//! pure-transactional units, and recycling workers reactively/proactively whenever
+//! an ordinary or mixed Django DB unit follows a runtime DB flush (`--ff`, retries,
+//! `CollectionScope::PerWorker` inventory, dynamic `getfixturevalue`, warm daemon).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -139,6 +141,8 @@ fn write_simulated_django_repo(root: &Path, state_dir: &Path, log_dir: Option<&P
     let log_literal = log_dir
         .map(|p| format!("{:?}", p.to_string_lossy()))
         .unwrap_or_else(|| "None".to_owned());
+    // In `tests/conftest.py` simulated repo, also record `transactional_db` fixture runs
+    // (including dynamic `request.getfixturevalue("transactional_db")`) as flushed.
     write_rel(
         root,
         "tests/conftest.py",
@@ -172,7 +176,8 @@ fn write_simulated_django_repo(root: &Path, state_dir: &Path, log_dir: Option<&P
                 "    return is_tx\n\n",
                 "@pytest.fixture\n",
                 "def transactional_db():\n",
-                "    return _STATE_DIR\n\n",
+                "    yield _STATE_DIR\n",
+                "    _flushed_marker().write_text('flushed', encoding='utf-8')\n\n",
                 "@pytest.fixture(autouse=True)\n",
                 "def _simulate_pytest_django_db(request):\n",
                 "    marker = request.node.get_closest_marker('django_db')\n",
@@ -358,8 +363,7 @@ async fn failed_first_transactional_unit_recycles_worker_before_ordinary_django_
 }
 
 #[tokio::test]
-async fn subsequent_django_units_recycle_after_transactional_while_ordinary_then_tx_reuses_worker()
-{
+async fn pure_transactional_units_reuse_worker_while_mixed_unit_recycles_reactively() {
     let Some(python) = find_pytest_python() else {
         return;
     };
@@ -380,6 +384,16 @@ async fn subsequent_django_units_recycle_after_transactional_while_ordinary_then
         &repo,
         "tests/test_ord_before.py",
         "import pytest\n\n@pytest.mark.django_db\ndef test_ord_before():\n    assert True\n",
+    );
+    write_rel(
+        &repo,
+        "tests/test_tx_pure_1.py",
+        "import pytest\n\n@pytest.mark.django_db(transaction=True)\ndef test_tx_pure_1():\n    assert True\n",
+    );
+    write_rel(
+        &repo,
+        "tests/test_tx_pure_2.py",
+        "def test_tx_pure_2(transactional_db):\n    assert transactional_db is not None\n",
     );
     write_rel(
         &repo,
@@ -413,12 +427,38 @@ async fn subsequent_django_units_recycle_after_transactional_while_ordinary_then
 
     let rep1 = execute_cold_run(&base_cfg).await.expect("run 1");
     assert_eq!(rep1.failed, 1);
-    assert_eq!(rep1.passed, 4);
+    assert_eq!(rep1.passed, 6);
 
-    // Fix the first transactional test and run with `--ff` on 1 worker:
-    // Order: test_tx_first (PID A) -> [recycle to PID B] -> test_ord_before (PID B)
-    //        -> first transactional/mixed unit (reuses PID B with 0 recycles!)
-    //        -> [recycle to PID C] -> second transactional/mixed unit (PID C).
+    // Fix the first transactional test and set deterministic LPT weights so tier-1 order is:
+    // test_tx_pure_1 (4000ms) -> test_tx_pure_2 (3000ms) -> test_mixed (2000ms) -> test_tx_last (1000ms).
+    let timings_path =
+        find_file_recursive(&cache, "timings.json").expect("timings.json persisted after run 1");
+    let mut history = TimingHistory::load(&timings_path);
+    history
+        .file_ms
+        .insert("tests/test_tx_pure_1.py".into(), 4_000.0);
+    history
+        .file_ms
+        .insert("tests/test_tx_pure_2.py".into(), 3_000.0);
+    history
+        .file_ms
+        .insert("tests/test_mixed.py".into(), 2_000.0);
+    history
+        .file_ms
+        .insert("tests/test_tx_last.py".into(), 1_000.0);
+    fs::write(
+        &timings_path,
+        serde_json::to_string_pretty(&history).expect("serialize timings"),
+    )
+    .expect("write timings");
+
+    // Expected execution on `-w 1` with `--ff`:
+    //   test_tx_first (PID A)
+    //   -> [proactive recycle to PID B] test_ord_before (PID B)
+    //   -> test_tx_pure_1 (reuses PID B, flushes DB!)
+    //   -> test_tx_pure_2 (reuses PID B with ZERO recycle!)
+    //   -> [reactive unit_needs_clean_django_worker recycle to PID C] test_mixed (PID C, ord+tx)
+    //   -> test_tx_last (reuses PID C with ZERO recycle!)
     write_rel(
         &repo,
         "tests/test_tx_first.py",
@@ -435,30 +475,51 @@ async fn subsequent_django_units_recycle_after_transactional_while_ordinary_then
         rep2.results
     );
     assert_eq!(rep2.verdict, ExecVerdict::Pass);
-    assert_eq!(rep2.passed, 5);
+    assert_eq!(rep2.passed, 7);
+    assert_eq!(
+        rep2.worker_restarts, 0,
+        "planned clean-Django recycles must not increment worker_restarts"
+    );
 
     let entries = read_exec_log(&log_dir);
-    assert_eq!(entries.len(), 5, "unexpected mixed exec log: {entries:?}");
-    assert_eq!(entries[0].1, "tx");
+    assert_eq!(entries.len(), 7, "unexpected mixed exec log: {entries:?}");
     assert!(entries[0].2.ends_with("test_tx_first"));
-    assert_eq!(entries[1].1, "ord");
     assert!(entries[1].2.ends_with("test_ord_before"));
+    assert!(entries[2].2.ends_with("test_tx_pure_1"));
+    assert!(entries[3].2.ends_with("test_tx_pure_2"));
+    assert!(entries[4].2.ends_with("test_mixed_ord"));
+    assert!(entries[5].2.ends_with("test_mixed_tx"));
+    assert!(entries[6].2.ends_with("test_tx_last"));
+
     assert_ne!(
         entries[0].0, entries[1].0,
-        "ordinary unit after --ff transactional unit must recycle into a fresh PID"
+        "ordinary unit after --ff transactional unit must proactively recycle to fresh PID"
     );
-    // Remaining 3 events are test_mixed (ord + tx) and test_tx_last (tx); whichever transactional
-    // unit runs right after test_ord_before reuses PID B (zero recycle!), and the next
-    // SqliteDjango unit recycles into a fresh PID C.
     assert_eq!(
         entries[1].0, entries[2].0,
-        "first transactional/mixed unit after ordinary unit reuses the clean worker with zero recycles"
+        "first pure-transactional unit after ordinary unit reuses PID B"
+    );
+    assert_eq!(
+        entries[2].0, entries[3].0,
+        "consecutive pure-transactional unit must reuse flushed PID B with zero recycles"
+    );
+    assert_ne!(
+        entries[3].0, entries[4].0,
+        "mixed unit after flushed transactional units must reactively recycle to fresh PID C"
+    );
+    assert_eq!(
+        entries[4].0, entries[5].0,
+        "mixed unit runs ordinary and transactional items in PID C"
+    );
+    assert_eq!(
+        entries[5].0, entries[6].0,
+        "pure-transactional unit after mixed unit must reuse flushed PID C with zero recycles"
     );
     let pid_set: std::collections::BTreeSet<&str> = entries.iter().map(|e| e.0.as_str()).collect();
     assert_eq!(
         pid_set.len(),
         3,
-        "expected 3 distinct PIDs (tx_first -> [recycle] ord+first_tx -> [recycle] second_tx): {entries:?}"
+        "expected exactly 3 PIDs (tx_first -> ord+pure1+pure2 -> mixed+tx_last): {entries:?}"
     );
 }
 
@@ -601,12 +662,14 @@ async fn warm_daemon_recycles_transactional_worker_before_django_runs_while_herm
         entries[4].0, entries[5].0,
         "mixed run executes ordinary and transactional tests in one worker"
     );
-    assert_ne!(
+    assert_eq!(
         entries[5].0, entries[6].0,
-        "warm daemon must recycle transactional worker before any subsequent SqliteDjango run"
+        "pure transactional run after mixed run must reuse warm worker with zero recycles"
     );
-    // Daemon housekeeping must not retire the pool between runs; recycles on runs 2, 5, and 6
-    // come strictly from supervisor `ran_transactional_django` tracking.
+    assert_eq!(r5.worker_restarts, 0);
+    assert_eq!(r6.worker_restarts, 0);
+    // Daemon housekeeping must not retire the pool between runs; recycles on runs 2 and 5
+    // come strictly from proactive/reactive clean-Django worker tracking.
     assert_eq!(r2.pool_ready_ms, 0);
     assert_eq!(r3.pool_ready_ms, 0);
     assert_eq!(r4.pool_ready_ms, 0);
@@ -671,62 +734,169 @@ async fn per_worker_inventory_recycles_flushed_worker_before_subsequent_mixed_dj
         );
     }
 
-    // Run on 2 workers (activates `Inventory` with 2 replicas for 3 mixed files -> must recycle!).
-    let cfg_2w = RunConfig {
+    // Run on both 2 workers and 1 worker (`CollectionScope::PerWorker` inventory with 3 mixed + 2 pure-tx).
+    for workers in [2usize, 1] {
+        clear_exec_log(&log_dir);
+        let cfg = RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(workers),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache.clone()),
+            test_timeout_secs: 30,
+            env_overrides: BTreeMap::from([("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())]),
+            ..RunConfig::default()
+        };
+        let rep = execute_cold_run(&cfg).await.expect("PerWorker run");
+        assert_eq!(
+            rep.schedule_diagnostics
+                .as_ref()
+                .expect("schedule_diagnostics")
+                .collection_hook_scope,
+            CollectionScope::PerWorker,
+            "expected test fixture to exercise CollectionScope::PerWorker inventory path ({workers}w)"
+        );
+        assert_eq!(
+            rep.exit_code, 0,
+            "PerWorker {workers}w mixed-file run failed: {:?}",
+            rep.results
+        );
+        assert_eq!(rep.verdict, ExecVerdict::Pass);
+        assert_eq!(rep.passed, 9);
+        assert_eq!(rep.worker_restarts, 0);
+
+        // Every mixed file's ordinary test must run on a distinct clean PID (3 mixed files => 3 PIDs),
+        // within each PID no ordinary test may ever follow a transactional test, AND the 2 pure-tx
+        // files must reuse flushed workers with ZERO additional recycles (total distinct PIDs == 3!).
+        let by_pid = read_exec_logs_by_pid(&log_dir);
+        for (pid, events) in &by_pid {
+            let mut saw_tx = false;
+            for (_, kind, nodeid) in events {
+                if kind == "tx" {
+                    saw_tx = true;
+                } else if kind == "ord" {
+                    assert!(
+                        !saw_tx,
+                        "ordinary test {nodeid} ran after a transactional test on pid {pid} ({workers}w): {events:?}"
+                    );
+                }
+            }
+        }
+        let entries = read_exec_log(&log_dir);
+        assert_eq!(
+            entries.len(),
+            9,
+            "unexpected per_worker {workers}w log: {entries:?}"
+        );
+        let mixed_ord_pids: std::collections::BTreeSet<&str> = entries
+            .iter()
+            .filter(|e| e.1 == "ord" && e.2.contains("test_mixed_"))
+            .map(|e| e.0.as_str())
+            .collect();
+        assert_eq!(
+            mixed_ord_pids.len(),
+            3,
+            "each mixed file must execute on a fresh clean PID ({workers}w): {entries:?}"
+        );
+        let all_pids: std::collections::BTreeSet<&str> =
+            entries.iter().map(|e| e.0.as_str()).collect();
+        assert_eq!(
+            all_pids.len(),
+            3,
+            "pure-transactional inventory jobs must reuse flushed workers with zero extra recycles ({workers}w): {entries:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dynamic_getfixturevalue_transactional_db_triggers_clean_worker_recycle() {
+    let Some(python) = find_pytest_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let state_dir = tmp.path().join("db_state");
+    let log_dir = tmp.path().join("dyn_gv_log");
+    write_simulated_django_repo(&repo, &state_dir, Some(&log_dir));
+
+    // Run 1: dynamically requests `transactional_db` via computed name (not static literal!)
+    // and fails so `--ff` schedules it first on Run 2.
+    write_rel(
+        &repo,
+        "tests/test_dyn_tx.py",
+        concat!(
+            "def test_dyn_flush(request):\n",
+            "    fx = 'trans' + 'actional_db'\n",
+            "    assert request.getfixturevalue(fx) is not None\n",
+            "    assert False\n",
+        ),
+    );
+    write_rel(
+        &repo,
+        "tests/test_ordinary_after.py",
+        "import pytest\n\n@pytest.mark.django_db\ndef test_ordinary_after():\n    assert True\n",
+    );
+    write_rel(
+        &repo,
+        "tests/test_pure_tx_after.py",
+        "import pytest\n\n@pytest.mark.django_db(transaction=True)\ndef test_pure_tx_after():\n    assert True\n",
+    );
+
+    let base_cfg = RunConfig {
         project_root: repo.clone(),
         python_exe: python.clone(),
-        workers: Some(2),
+        workers: Some(1),
         role: SlotRole::Agent,
         cache_dir: Some(cache.clone()),
         test_timeout_secs: 30,
         env_overrides: BTreeMap::from([("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())]),
         ..RunConfig::default()
     };
-    let rep = execute_cold_run(&cfg_2w).await.expect("PerWorker 2w run");
-    assert_eq!(
-        rep.schedule_diagnostics
-            .as_ref()
-            .expect("schedule_diagnostics")
-            .collection_hook_scope,
-        CollectionScope::PerWorker,
-        "expected test fixture to exercise CollectionScope::PerWorker inventory path"
-    );
-    assert_eq!(
-        rep.exit_code, 0,
-        "PerWorker mixed-file run failed: {:?}",
-        rep.results
-    );
-    assert_eq!(rep.verdict, ExecVerdict::Pass);
-    assert_eq!(rep.passed, 9);
 
-    // Every mixed file's ordinary test must run on a distinct clean PID (3 mixed files => >=3 PIDs
-    // across 2 workers, proving a flushed worker recycled before running the 3rd mixed file!), and
-    // within each PID no ordinary test may ever follow a transactional test.
-    let by_pid = read_exec_logs_by_pid(&log_dir);
-    for (pid, events) in &by_pid {
-        let mut saw_tx = false;
-        for (_, kind, nodeid) in events {
-            if kind == "tx" {
-                saw_tx = true;
-            } else if kind == "ord" {
-                assert!(
-                    !saw_tx,
-                    "ordinary test {nodeid} ran after a transactional test on pid {pid}: {events:?}"
-                );
-            }
-        }
-    }
-    let entries = read_exec_log(&log_dir);
-    assert_eq!(entries.len(), 9, "unexpected per_worker log: {entries:?}");
-    let mixed_ord_pids: std::collections::BTreeSet<&str> = entries
-        .iter()
-        .filter(|e| e.1 == "ord" && e.2.contains("test_mixed_"))
-        .map(|e| e.0.as_str())
-        .collect();
+    let rep1 = execute_cold_run(&base_cfg).await.expect("run 1");
+    assert_eq!(rep1.failed, 1);
+    assert_eq!(rep1.passed, 2);
+
+    // Fix test_dyn_flush and run with `--ff` on 1 worker:
+    // test_dyn_tx (PID A, dynamically calls getfixturevalue("transactional_db") -> flushed!)
+    // -> [clean recycle to PID B] test_ordinary_after (PID B)
+    // -> test_pure_tx_after (reuses PID B, 0 extra recycles!).
+    write_rel(
+        &repo,
+        "tests/test_dyn_tx.py",
+        concat!(
+            "def test_dyn_flush(request):\n",
+            "    fx = 'trans' + 'actional_db'\n",
+            "    assert request.getfixturevalue(fx) is not None\n",
+        ),
+    );
+    clear_exec_log(&log_dir);
+
+    let mut ff_cfg = base_cfg;
+    ff_cfg.failed_first = true;
+    let rep2 = execute_cold_run(&ff_cfg).await.expect("run 2 --ff");
     assert_eq!(
-        mixed_ord_pids.len(),
-        3,
-        "each mixed file must execute on a fresh clean PID when mixed files outnumber workers: {entries:?}"
+        rep2.exit_code, 0,
+        "dynamic getfixturevalue --ff run failed: {:?}",
+        rep2.results
+    );
+    assert_eq!(rep2.verdict, ExecVerdict::Pass);
+    assert_eq!(rep2.passed, 3);
+    assert_eq!(rep2.worker_restarts, 0);
+
+    let entries = read_exec_log(&log_dir);
+    assert_eq!(entries.len(), 3, "unexpected dyn_gv log: {entries:?}");
+    assert!(entries[0].2.ends_with("test_dyn_flush"));
+    assert!(entries[1].2.ends_with("test_ordinary_after"));
+    assert!(entries[2].2.ends_with("test_pure_tx_after"));
+    assert_ne!(
+        entries[0].0, entries[1].0,
+        "dynamic request.getfixturevalue('transactional_db') must mark worker flushed and recycle before ordinary django_db"
+    );
+    assert_eq!(
+        entries[1].0, entries[2].0,
+        "pure transactional unit after ordinary unit reuses PID B"
     );
 }
 
@@ -840,5 +1010,289 @@ async fn real_pytest_django_session_seeded_rows_survive_heavy_transactional_file
         );
         assert_eq!(rep.verdict, ExecVerdict::Pass);
         assert_eq!(rep.passed, 20);
+        assert_eq!(rep.worker_restarts, 0);
     }
+}
+
+#[tokio::test]
+async fn real_pytest_django_pure_transactional_files_reuse_worker_and_testcase_distinction() {
+    let Some(python) = find_django_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("django_pure_tx_repo");
+    let cache = tmp.path().join("cache");
+    let pid_log = tmp.path().join("pids.log");
+    let pid_log_literal = format!("{:?}", pid_log.to_string_lossy());
+
+    write_rel(
+        &repo,
+        "pytest.ini",
+        "[pytest]\nDJANGO_SETTINGS_MODULE = settings\ntestpaths = tests\n",
+    );
+    write_rel(
+        &repo,
+        "settings.py",
+        concat!(
+            "SECRET_KEY = 'test-secret'\n",
+            "USE_TZ = True\n",
+            "INSTALLED_APPS = [\n",
+            "    'django.contrib.contenttypes',\n",
+            "    'django.contrib.auth',\n",
+            "]\n",
+            "DATABASES = {\n",
+            "    'default': {\n",
+            "        'ENGINE': 'django.db.backends.sqlite3',\n",
+            "        'NAME': ':memory:',\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+    write_rel(
+        &repo,
+        "tests/conftest.py",
+        &format!(
+            concat!(
+                "import os\n",
+                "from pathlib import Path\n",
+                "import pytest\n",
+                "from django.contrib.auth.models import Group\n\n",
+                "@pytest.fixture(scope='session')\n",
+                "def django_db_setup(django_db_setup, django_db_blocker):\n",
+                "    with django_db_blocker.unblock():\n",
+                "        Group.objects.get_or_create(name='session-seed')\n\n",
+                "@pytest.fixture(autouse=True)\n",
+                "def _log_pid(request):\n",
+                "    with Path({pid_log_literal}).open('a', encoding='utf-8') as fh:\n",
+                "        fh.write(f'{{os.getpid()}}|{{request.node.nodeid}}\\n')\n",
+            ),
+            pid_log_literal = pid_log_literal,
+        ),
+    );
+
+    // 3 pure-transactional files (marker, fixture, TransactionTestCase) + 1 ordinary TestCase!
+    // In Django, `TestCase` inherits from `TransactionTestCase` and must NOT be classified as
+    // transactional (runs first on the clean worker, sees session seed, does not flush!).
+    write_rel(
+        &repo,
+        "tests/test_ordinary_testcase.py",
+        concat!(
+            "from django.contrib.auth.models import Group\n",
+            "from django.test import TestCase\n\n",
+            "class OrdinaryDjangoTestCase(TestCase):\n",
+            "    def test_sees_seed(self):\n",
+            "        assert Group.objects.filter(name='session-seed').exists()\n",
+        ),
+    );
+    write_rel(
+        &repo,
+        "tests/test_pure_tx_marker.py",
+        concat!(
+            "import pytest\n",
+            "from django.contrib.auth.models import Group\n\n",
+            "@pytest.mark.django_db(transaction=True)\n",
+            "def test_tx_marker():\n",
+            "    Group.objects.create(name='m1')\n",
+            "    assert Group.objects.filter(name='m1').exists()\n",
+        ),
+    );
+    write_rel(
+        &repo,
+        "tests/test_pure_tx_fixture.py",
+        concat!(
+            "from django.contrib.auth.models import Group\n\n",
+            "def test_tx_fixture(transactional_db):\n",
+            "    Group.objects.create(name='f1')\n",
+            "    assert Group.objects.filter(name='f1').exists()\n",
+        ),
+    );
+    write_rel(
+        &repo,
+        "tests/test_pure_tx_testcase.py",
+        concat!(
+            "from django.contrib.auth.models import Group\n",
+            "from django.test import TransactionTestCase\n\n",
+            "class PureTxCase(TransactionTestCase):\n",
+            "    def test_tx_case(self):\n",
+            "        Group.objects.create(name='c1')\n",
+            "        assert Group.objects.filter(name='c1').exists()\n",
+        ),
+    );
+
+    let cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        sqlite_template: true,
+        test_timeout_secs: 60,
+        ..RunConfig::default()
+    };
+
+    // Run 1 primes the SQLite template; Run 2 proves all 4 files (1 ordinary TestCase +
+    // 3 consecutive pure-transactional files) execute in ONE worker PID with 1 template hit!
+    let rep1 = execute_cold_run(&cfg).await.expect("real django run 1");
+    assert_eq!(rep1.exit_code, 0, "run 1 failed: {:?}", rep1.results);
+    assert_eq!(rep1.passed, 4);
+    assert_eq!(rep1.worker_restarts, 0);
+
+    let _ = fs::remove_file(&pid_log);
+    let rep2 = execute_cold_run(&cfg).await.expect("real django run 2");
+    assert_eq!(rep2.exit_code, 0, "run 2 failed: {:?}", rep2.results);
+    assert_eq!(rep2.passed, 4);
+    assert_eq!(rep2.worker_restarts, 0);
+    assert_eq!(
+        rep2.db_template_hits, 1,
+        "consecutive pure-transactional files on -w 1 must reuse 1 worker (1 template hit): {rep2:?}"
+    );
+    let lines = fs::read_to_string(&pid_log).expect("read pid log");
+    let pids: std::collections::BTreeSet<&str> = lines
+        .lines()
+        .map(|l| l.split('|').next().expect("pid"))
+        .collect();
+    assert_eq!(
+        pids.len(),
+        1,
+        "expected all 4 files (TestCase + 3 pure-tx) to share 1 PID with zero recycles:\n{lines}"
+    );
+}
+
+#[tokio::test]
+async fn real_pytest_django_call_command_flush_triggers_clean_worker_recycle() {
+    let Some(python) = find_django_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("django_flush_cmd_repo");
+    let cache = tmp.path().join("cache");
+    let pid_log = tmp.path().join("flush_pids.log");
+    let pid_log_literal = format!("{:?}", pid_log.to_string_lossy());
+
+    write_rel(
+        &repo,
+        "pytest.ini",
+        "[pytest]\nDJANGO_SETTINGS_MODULE = settings\ntestpaths = tests\n",
+    );
+    write_rel(
+        &repo,
+        "settings.py",
+        concat!(
+            "SECRET_KEY = 'test-secret'\n",
+            "USE_TZ = True\n",
+            "INSTALLED_APPS = [\n",
+            "    'django.contrib.contenttypes',\n",
+            "    'django.contrib.auth',\n",
+            "]\n",
+            "DATABASES = {\n",
+            "    'default': {\n",
+            "        'ENGINE': 'django.db.backends.sqlite3',\n",
+            "        'NAME': ':memory:',\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+    write_rel(
+        &repo,
+        "tests/conftest.py",
+        &format!(
+            concat!(
+                "import os\n",
+                "from pathlib import Path\n",
+                "import pytest\n",
+                "from django.contrib.auth.models import Group\n\n",
+                "@pytest.fixture(scope='session')\n",
+                "def django_db_setup(django_db_setup, django_db_blocker):\n",
+                "    with django_db_blocker.unblock():\n",
+                "        Group.objects.get_or_create(name='session-seed')\n\n",
+                "@pytest.fixture(autouse=True)\n",
+                "def _log_pid(request):\n",
+                "    with Path({pid_log_literal}).open('a', encoding='utf-8') as fh:\n",
+                "        fh.write(f'{{os.getpid()}}|{{request.node.nodeid}}\\n')\n",
+            ),
+            pid_log_literal = pid_log_literal,
+        ),
+    );
+
+    // Run 1: a `SimpleTestCase` with ordinary `@pytest.mark.django_db` (NOT transactional!)
+    // manually runs `call_command('flush')` outside transaction rollback (because pytest-django's
+    // `_django_db_helper` skips wrapping `SimpleTestCase` in an atomic block while still setting
+    // up the `default` DB), and fails so `--ff` puts it first on Run 2.
+    write_rel(
+        &repo,
+        "tests/test_manual_flush.py",
+        concat!(
+            "import pytest\n",
+            "from django.core.management import call_command\n",
+            "from django.test import SimpleTestCase\n\n",
+            "@pytest.mark.django_db\n",
+            "class ManualFlushCase(SimpleTestCase):\n",
+            "    databases = {'default'}\n",
+            "    def test_manual_flush(self):\n",
+            "        call_command('flush', verbosity=0, interactive=False)\n",
+            "        assert False\n",
+        ),
+    );
+    write_rel(
+        &repo,
+        "tests/test_ordinary_testcase.py",
+        concat!(
+            "from django.contrib.auth.models import Group\n",
+            "from django.test import TestCase\n\n",
+            "class SeesSeedCase(TestCase):\n",
+            "    def test_sees_seed(self):\n",
+            "        assert Group.objects.filter(name='session-seed').exists()\n",
+        ),
+    );
+
+    let base_cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        sqlite_template: false,
+        test_timeout_secs: 60,
+        ..RunConfig::default()
+    };
+
+    let rep1 = execute_cold_run(&base_cfg).await.expect("run 1");
+    assert_eq!(rep1.failed, 1, "manual flush run 1 report: {rep1:?}");
+
+    write_rel(
+        &repo,
+        "tests/test_manual_flush.py",
+        concat!(
+            "import pytest\n",
+            "from django.core.management import call_command\n",
+            "from django.test import SimpleTestCase\n\n",
+            "@pytest.mark.django_db\n",
+            "class ManualFlushCase(SimpleTestCase):\n",
+            "    databases = {'default'}\n",
+            "    def test_manual_flush(self):\n",
+            "        call_command('flush', verbosity=0, interactive=False)\n",
+        ),
+    );
+    let _ = fs::remove_file(&pid_log);
+
+    let mut ff_cfg = base_cfg;
+    ff_cfg.failed_first = true;
+    let rep2 = execute_cold_run(&ff_cfg).await.expect("run 2 --ff");
+    assert_eq!(
+        rep2.exit_code, 0,
+        "manual call_command('flush') followed by TestCase must recycle worker cleanly: {:?}",
+        rep2.results
+    );
+    assert_eq!(rep2.passed, 2);
+    assert_eq!(rep2.worker_restarts, 0);
+    let lines = fs::read_to_string(&pid_log).expect("read flush pid log");
+    let pids: std::collections::BTreeSet<&str> = lines
+        .lines()
+        .map(|l| l.split('|').next().expect("pid"))
+        .collect();
+    assert_eq!(
+        pids.len(),
+        2,
+        "manual call_command('flush') must recycle to a fresh PID before TestCase:\n{lines}"
+    );
 }

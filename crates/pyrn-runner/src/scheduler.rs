@@ -628,6 +628,7 @@ pub struct AffinityWorkQueue {
     sharded_files: HashMap<String, Vec<usize>>,
     pub(crate) inventory: Option<Inventory>,
     inventory_unit: Option<WorkUnit>,
+    inventory_unit_ids: HashSet<String>,
     collection_wrappers: crate::protocol::CollectionWrappers,
     pub(crate) collection_nodeids: BTreeMap<String, Vec<String>>,
     package_fixture_files: HashMap<String, Vec<String>>,
@@ -849,6 +850,7 @@ impl AffinityWorkQueue {
         let mut package_root_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut sharded_files = HashMap::new();
         let mut inventory = None;
+        let mut inventory_unit_ids = HashSet::new();
         let mut package_fixture_files = HashMap::new();
         let mut module_fixture_files = HashSet::new();
         let mut serial_files = HashSet::new();
@@ -958,14 +960,16 @@ impl AffinityWorkQueue {
                 has_transactional_django_db: group_transactional_django_db,
                 speculative_custom_paths: group_speculative,
             };
+            let mut unit_is_inventory = false;
             if let Some(groups) = inventory_groups
-                && planning_workers > 1
+                && (planning_workers > 1 || (group_transactional_django_db && unit.paths.len() > 1))
             {
                 debug_assert_eq!(unit.paths.len(), files.len());
                 let plan =
                     Inventory::plan(files, groups, &unit.paths, planning_workers, |f, pinned| {
                         let cost = estimate_file_ms(f, history).max(1.0);
                         let splits = if shard_heavy
+                            && planning_workers > 1
                             && !pinned
                             && !any_explicit
                             && !f.speculative_custom_file
@@ -996,12 +1000,17 @@ impl AffinityWorkQueue {
                         };
                         (priority, splits)
                     });
-                if plan.replicas() > 1 && !(is_auto && files.len() <= 2 && plan.replicas() <= 2) {
+                let multi_worker_inventory =
+                    plan.replicas() > 1 && !(is_auto && files.len() <= 2 && plan.replicas() <= 2);
+                let single_worker_tx_inventory =
+                    group_transactional_django_db && plan.capacity() > 1 && plan.replicas() >= 1;
+                if multi_worker_inventory || single_worker_tx_inventory {
                     debug_assert!(files.iter().any(|f| f.lane != ResourceLane::SerialExternal));
                     unit.lane = parallel_lane;
                     unit.shard_total = plan.replicas();
                     unit.estimated_ms /= unit.shard_total as f64;
                     inventory = Some(plan);
+                    unit_is_inventory = true;
                 }
             }
             let units = match unit.lane {
@@ -1014,6 +1023,9 @@ impl AffinityWorkQueue {
             for index in 0..unit.shard_total {
                 unit.unit_id = format!("u{next_id:04}");
                 unit.shard_index = index;
+                if unit_is_inventory {
+                    inventory_unit_ids.insert(unit.unit_id.clone());
+                }
                 units.push(unit.clone());
                 next_id += 1;
             }
@@ -1393,6 +1405,7 @@ impl AffinityWorkQueue {
             sharded_files,
             inventory,
             inventory_unit: None,
+            inventory_unit_ids,
             collection_wrappers: BTreeMap::new(),
             collection_nodeids: BTreeMap::new(),
             package_fixture_files,
@@ -1771,6 +1784,10 @@ impl AffinityWorkQueue {
         None
     }
 
+    fn is_inventory_unit(&self, unit: &WorkUnit) -> bool {
+        self.inventory.is_some() && self.inventory_unit_ids.contains(&unit.unit_id)
+    }
+
     pub(crate) fn unit_collection(&self, unit: &WorkUnit) -> crate::protocol::UnitCollection {
         let mut collection_nodeids = BTreeMap::new();
         if !self.collection_nodeids.is_empty() {
@@ -1785,7 +1802,7 @@ impl AffinityWorkQueue {
             inventory_splits: self
                 .inventory
                 .as_ref()
-                .filter(|_| unit.shard_total > 1)
+                .filter(|_| self.is_inventory_unit(unit))
                 .map(|plan| plan.splits.clone())
                 .unwrap_or_default(),
             collection_nodeids,
@@ -1823,11 +1840,11 @@ impl AffinityWorkQueue {
                 .hermetic
                 .front()
                 .or(self.sqlite_django.front())
-                .is_some_and(|unit| unit.shard_total > 1)
+                .is_some_and(|unit| self.is_inventory_unit(unit))
     }
 
     pub(crate) fn shard_positions(&self, unit: &WorkUnit) -> Vec<usize> {
-        if unit.shard_total > 1
+        if self.is_inventory_unit(unit)
             && let Some(plan) = &self.inventory
         {
             return plan.roots.clone();
@@ -1861,8 +1878,14 @@ impl AffinityWorkQueue {
         paths.iter().any(|path| self.django_db_files.contains(path))
     }
 
-    pub(crate) fn unit_requires_clean_django_worker(&self, unit: &WorkUnit) -> bool {
-        unit.lane == ResourceLane::SqliteDjango || self.paths_use_django_db(&unit.paths)
+    /// Returns `true` when `unit` is statically known to be an ordinary (non-transactional)
+    /// Django DB unit that should proactively recycle a flushed worker before dispatch,
+    /// avoiding even a collection round-trip. Transactional/mixed units (`has_transactional_django_db`)
+    /// are dispatched directly so the worker's exact runtime collected-item check recycles only
+    /// when a collected item needs an unflushed Django DB.
+    pub(crate) fn unit_requires_proactive_clean_django_worker(&self, unit: &WorkUnit) -> bool {
+        !unit.has_transactional_django_db
+            && (unit.lane == ResourceLane::SqliteDjango || self.paths_use_django_db(&unit.paths))
     }
 
     pub fn register_worker_slot(
@@ -5519,7 +5542,7 @@ def ordinary(fn):
                 (
                     u.paths[0].as_str(),
                     u.has_transactional_django_db,
-                    queue.unit_requires_clean_django_worker(u),
+                    queue.unit_requires_proactive_clean_django_worker(u),
                 )
             })
             .collect();
@@ -5528,11 +5551,12 @@ def ordinary(fn):
             vec![
                 ("tests/test_ord_medium.py", false, true),
                 ("tests/test_ord_tiny.py", false, true),
-                ("tests/test_tx_huge.py", true, true),
-                ("tests/test_tx_medium.py", true, true),
+                ("tests/test_tx_huge.py", true, false),
+                ("tests/test_tx_medium.py", true, false),
             ]
         );
-        // Every SqliteDjango path requires a clean worker after any transactional run.
+        // Ordinary SqliteDjango units proactively require a clean worker; transactional/mixed units
+        // rely on the worker's exact runtime collected-item check.
         assert!(queue.paths_have_transactional_django_db(&["tests/test_tx_huge.py".into()]));
         assert!(queue.paths_use_django_db(&["tests/test_tx_huge.py".into()]));
         assert!(!queue.paths_have_transactional_django_db(&["tests/test_ord_tiny.py".into()]));
@@ -5597,7 +5621,10 @@ def ordinary(fn):
                 unit.paths
             );
             assert_eq!(unit.has_transactional_django_db, first_tx);
-            assert!(queue.unit_requires_clean_django_worker(unit));
+            assert_eq!(
+                queue.unit_requires_proactive_clean_django_worker(unit),
+                !first_tx
+            );
             if first_tx {
                 saw_tx = true;
                 tx_units += 1;
@@ -5725,17 +5752,17 @@ def ordinary(fn):
             vec!["tests/test_standalone_ord.py"]
         );
         assert!(!queue.sqlite_django[0].has_transactional_django_db);
-        assert!(queue.unit_requires_clean_django_worker(&queue.sqlite_django[0]));
+        assert!(queue.unit_requires_proactive_clean_django_worker(&queue.sqlite_django[0]));
 
         assert_eq!(
             queue.sqlite_django[1].paths,
             vec!["tests/test_standalone_tx.py"]
         );
         assert!(queue.sqlite_django[1].has_transactional_django_db);
-        assert!(queue.unit_requires_clean_django_worker(&queue.sqlite_django[1]));
+        assert!(!queue.unit_requires_proactive_clean_django_worker(&queue.sqlite_django[1]));
 
         assert!(queue.sqlite_django[2].has_transactional_django_db);
         assert_eq!(queue.sqlite_django[2].paths.len(), 2);
-        assert!(queue.unit_requires_clean_django_worker(&queue.sqlite_django[2]));
+        assert!(!queue.unit_requires_proactive_clean_django_worker(&queue.sqlite_django[2]));
     }
 }

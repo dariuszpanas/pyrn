@@ -162,7 +162,7 @@ pub(crate) struct CheckedRunUnit<'a> {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub item_checks: &'a BTreeMap<String, String>,
     #[serde(flatten)]
-    pub collection: UnitCollection,
+    pub collection: &'a UnitCollection,
 }
 
 /// Local conftest path -> (wrapped import, wrapper class, original member).
@@ -230,9 +230,27 @@ pub enum WorkerEvent {
         item_count: usize,
         file_groups: Vec<usize>,
         file_counts: Vec<usize>,
+        /// Exact `(root, shard)` jobs whose collected items need an unflushed Django DB.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clean_django_jobs: Option<Vec<(usize, usize)>>,
+        /// True when this worker already flushed Django DB state in an earlier run.
+        #[serde(default)]
+        flushed_django_db: bool,
     },
     InventoryNext {
         unit_id: String,
+        /// True when this worker has flushed Django DB state.
+        #[serde(default)]
+        flushed_django_db: bool,
+    },
+    /// Flushed worker refused to execute a unit (or pulled inventory job) before item 0
+    /// because at least one collected item needs an unflushed Django DB.
+    UnitNeedsCleanDjangoWorker {
+        unit_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rejected_jobs: Vec<(usize, usize)>,
+        #[serde(default)]
+        unverified_audit_callback: bool,
     },
     Hello {
         auth_token: String,
@@ -332,6 +350,10 @@ pub enum WorkerEvent {
         /// True when a seed-only unit suspended monitoring on a tainted tail item.
         #[serde(default)]
         untraced_monitoring_suspended: bool,
+        /// True when this worker has flushed Django DB state (via transactional test,
+        /// dynamic transactional fixture request, or `flush` management command).
+        #[serde(default)]
+        flushed_django_db: bool,
     },
     SessionClosed {
         unverified_audit_callback: bool,
@@ -880,7 +902,7 @@ mod tests {
                 trace_for_seed_only: false,
                 poll_seed_veto: false,
                 item_checks,
-                collection: UnitCollection {
+                collection: &UnitCollection {
                     full_inventory: false,
                     inventory_splits: Vec::new(),
                     collection_nodeids: BTreeMap::new(),
