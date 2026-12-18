@@ -1296,3 +1296,341 @@ async fn real_pytest_django_call_command_flush_triggers_clean_worker_recycle() {
         "manual call_command('flush') must recycle to a fresh PID before TestCase:\n{lines}"
     );
 }
+
+#[tokio::test]
+async fn real_pytest_django_dynamic_ordinary_db_requests_recycle_clean_worker() {
+    let Some(python) = find_django_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("django_dyn_ord_db_repo");
+    let cache = tmp.path().join("cache");
+    let pid_log = tmp.path().join("dyn_ord_pids.log");
+    let pid_log_literal = format!("{:?}", pid_log.to_string_lossy());
+
+    write_rel(
+        &repo,
+        "pytest.ini",
+        "[pytest]\nDJANGO_SETTINGS_MODULE = settings\ntestpaths = tests\npythonpath = . tests\n",
+    );
+    write_rel(
+        &repo,
+        "settings.py",
+        concat!(
+            "SECRET_KEY = 'test-secret'\n",
+            "USE_TZ = True\n",
+            "INSTALLED_APPS = [\n",
+            "    'django.contrib.contenttypes',\n",
+            "    'django.contrib.auth',\n",
+            "]\n",
+            "DATABASES = {\n",
+            "    'default': {\n",
+            "        'ENGINE': 'django.db.backends.sqlite3',\n",
+            "        'NAME': ':memory:',\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+    write_rel(
+        &repo,
+        "tests/db_helpers.py",
+        concat!(
+            "def activate_backend(req, backend_name):\n",
+            "    return req.getfixturevalue(backend_name)\n",
+        ),
+    );
+    let base_conftest = format!(
+        concat!(
+            "import os\n",
+            "from pathlib import Path\n",
+            "import pytest\n",
+            "from django.contrib.auth.models import Group\n",
+            "from django.test.utils import setup_databases, teardown_databases\n\n",
+            "@pytest.fixture(scope='session')\n",
+            "def django_db_setup(django_test_environment, django_db_blocker):\n",
+            "    with django_db_blocker.unblock():\n",
+            "        cfg = setup_databases(verbosity=0, interactive=False, aliases={{'default'}})\n",
+            "        Group.objects.get_or_create(name='session-seed')\n",
+            "    yield\n",
+            "    with django_db_blocker.unblock():\n",
+            "        teardown_databases(cfg, verbosity=0)\n\n",
+            "@pytest.fixture(params=['a', 'b'])\n",
+            "def benign_param(request):\n",
+            "    return request.param\n\n",
+            "@pytest.fixture\n",
+            "def dynamic_db_fixture(request):\n",
+            "    backend_name = 'd' + 'b'\n",
+            "    return request.getfixturevalue(backend_name)\n\n",
+            "@pytest.fixture(autouse=True)\n",
+            "def _log_pid(request):\n",
+            "    with Path({pid_log_literal}).open('a', encoding='utf-8') as fh:\n",
+            "        fh.write(f'{{os.getpid()}}|{{request.node.nodeid}}\\n')\n",
+        ),
+        pid_log_literal = pid_log_literal,
+    );
+    write_rel(&repo, "tests/conftest.py", &base_conftest);
+
+    // Run 1: transactional file fails so `--ff` puts it first on Run 2.
+    write_rel(
+        &repo,
+        "tests/test_tx_flush_first.py",
+        concat!(
+            "import pytest\n",
+            "from django.contrib.auth.models import Group\n\n",
+            "@pytest.mark.django_db(transaction=True)\n",
+            "def test_tx_flush_first():\n",
+            "    Group.objects.create(name='tx-first')\n",
+            "    assert False\n",
+        ),
+    );
+    // Pure transactional test using benign `request.param` fixture: must reuse flushed PID A.
+    write_rel(
+        &repo,
+        "tests/test_tx_pure_benign.py",
+        concat!(
+            "import pytest\n",
+            "from django.contrib.auth.models import Group\n\n",
+            "@pytest.mark.django_db(transaction=True)\n",
+            "def test_tx_pure_benign(benign_param):\n",
+            "    Group.objects.create(name=f'tx-{{benign_param}}')\n",
+            "    assert benign_param in ('a', 'b')\n",
+        ),
+    );
+    // Unmarked test dynamically requesting ordinary `db` directly via `request.getfixturevalue`.
+    write_rel(
+        &repo,
+        "tests/test_dyn_direct.py",
+        concat!(
+            "from django.contrib.auth.models import Group\n\n",
+            "def test_dyn_direct(request):\n",
+            "    backend_name = 'd' + 'b'\n",
+            "    request.getfixturevalue(backend_name)\n",
+            "    assert Group.objects.filter(name='session-seed').exists()\n",
+        ),
+    );
+    // Unmarked test dynamically requesting ordinary `db` through a conftest fixture.
+    write_rel(
+        &repo,
+        "tests/test_dyn_fixture.py",
+        concat!(
+            "from django.contrib.auth.models import Group\n\n",
+            "def test_dyn_fixture(dynamic_db_fixture):\n",
+            "    assert Group.objects.filter(name='session-seed').exists()\n",
+        ),
+    );
+    // Second transactional file to flush PID B before hermetic tests run.
+    write_rel(
+        &repo,
+        "tests/test_tx_flush_tail.py",
+        concat!(
+            "import pytest\n",
+            "from django.contrib.auth.models import Group\n\n",
+            "@pytest.mark.django_db(transaction=True)\n",
+            "def test_tx_flush_tail():\n",
+            "    Group.objects.create(name='tx-tail')\n",
+            "    assert Group.objects.filter(name='tx-tail').exists()\n",
+        ),
+    );
+    // Non-DB test using benign `request.param` + autouse `_log_pid(request.node)`:
+    // must reuse flushed PID B with ZERO false recycles.
+    write_rel(
+        &repo,
+        "tests/test_benign_param.py",
+        concat!(
+            "def test_benign_param(benign_param):\n",
+            "    assert benign_param in ('a', 'b')\n",
+        ),
+    );
+    // Unmarked test delegating `request` to an external helper that requests ordinary `db`.
+    write_rel(
+        &repo,
+        "tests/test_dyn_helper.py",
+        concat!(
+            "from django.contrib.auth.models import Group\n",
+            "from db_helpers import activate_backend\n\n",
+            "def test_dyn_helper(request):\n",
+            "    activate_backend(request, 'd' + 'b')\n",
+            "    assert Group.objects.filter(name='session-seed').exists()\n",
+        ),
+    );
+
+    let base_cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        sqlite_template: false,
+        test_timeout_secs: 60,
+        ..RunConfig::default()
+    };
+
+    let rep1 = execute_cold_run(&base_cfg).await.expect("run 1");
+    assert_eq!(rep1.failed, 1, "run 1 report: {rep1:?}");
+    assert_eq!(rep1.passed, 8, "run 1 report: {rep1:?}");
+
+    // Deterministic LPT weights so `-w 1 --ff` executes:
+    //   PID A: test_tx_flush_first (flushes!) -> test_tx_pure_benign (0 recycles!)
+    //   PID B: [reactive recycle] test_dyn_direct -> test_dyn_fixture -> test_tx_flush_tail (flushes!)
+    //          -> test_benign_param (benign request.param on flushed PID B -> 0 false recycles!)
+    //   PID C: [reactive recycle] test_dyn_helper (helper(request, 'db') on clean PID C!)
+    let timings_path =
+        find_file_recursive(&cache, "timings.json").expect("timings.json persisted after run 1");
+    let mut history = TimingHistory::load(&timings_path);
+    history
+        .file_ms
+        .insert("tests/test_tx_pure_benign.py".into(), 5_000.0);
+    history
+        .file_ms
+        .insert("tests/test_dyn_direct.py".into(), 4_000.0);
+    history
+        .file_ms
+        .insert("tests/test_dyn_fixture.py".into(), 3_000.0);
+    history
+        .file_ms
+        .insert("tests/test_tx_flush_tail.py".into(), 1_000.0);
+    history
+        .file_ms
+        .insert("tests/test_benign_param.py".into(), 2_000.0);
+    history
+        .file_ms
+        .insert("tests/test_dyn_helper.py".into(), 500.0);
+    fs::write(
+        &timings_path,
+        serde_json::to_string_pretty(&history).expect("serialize timings"),
+    )
+    .expect("write timings");
+
+    write_rel(
+        &repo,
+        "tests/test_tx_flush_first.py",
+        concat!(
+            "import pytest\n",
+            "from django.contrib.auth.models import Group\n\n",
+            "@pytest.mark.django_db(transaction=True)\n",
+            "def test_tx_flush_first():\n",
+            "    Group.objects.create(name='tx-first')\n",
+            "    assert Group.objects.filter(name='tx-first').exists()\n",
+        ),
+    );
+    let _ = fs::remove_file(&pid_log);
+
+    let mut ff_cfg = base_cfg.clone();
+    ff_cfg.failed_first = true;
+    let rep2 = execute_cold_run(&ff_cfg).await.expect("run 2 --ff");
+    assert_eq!(
+        rep2.exit_code, 0,
+        "dynamic ordinary db --ff run failed: {:?}",
+        rep2.results
+    );
+    assert_eq!(rep2.verdict, ExecVerdict::Pass);
+    assert_eq!(rep2.passed, 9);
+    assert_eq!(rep2.worker_restarts, 0);
+
+    let lines = fs::read_to_string(&pid_log).expect("read pid log");
+    let rows: Vec<(&str, &str)> = lines
+        .lines()
+        .map(|l| l.split_once('|').expect("pid|nodeid"))
+        .collect();
+    assert_eq!(rows.len(), 9, "unexpected pid log:\n{lines}");
+    let pid_of = |needle: &str| -> &str {
+        rows.iter()
+            .find(|(_, nid)| nid.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle} in:\n{lines}"))
+            .0
+    };
+    let pid_first = pid_of("test_tx_flush_first");
+    let pid_pure_benign = pid_of("test_tx_pure_benign");
+    let pid_dyn_direct = pid_of("test_dyn_direct");
+    let pid_dyn_fixture = pid_of("test_dyn_fixture");
+    let pid_tx_tail = pid_of("test_tx_flush_tail");
+    let pid_benign_param = pid_of("test_benign_param");
+    let pid_dyn_helper = pid_of("test_dyn_helper");
+
+    assert_eq!(
+        pid_first, pid_pure_benign,
+        "pure-tx test with benign request.param must reuse flushed PID A:\n{lines}"
+    );
+    assert_ne!(
+        pid_first, pid_dyn_direct,
+        "unmarked direct request.getfixturevalue('db') must recycle to clean PID B:\n{lines}"
+    );
+    assert_eq!(
+        pid_dyn_direct, pid_dyn_fixture,
+        "consecutive dynamic ordinary db tests share clean PID B:\n{lines}"
+    );
+    assert_eq!(
+        pid_dyn_fixture, pid_tx_tail,
+        "transactional tail reuses clean PID B before flushing:\n{lines}"
+    );
+    assert_eq!(
+        pid_tx_tail, pid_benign_param,
+        "benign request.param / request.node non-DB test must reuse flushed PID B without false recycle:\n{lines}"
+    );
+    assert_ne!(
+        pid_tx_tail, pid_dyn_helper,
+        "unmarked helper(request, 'db') after flush must recycle to clean PID C:\n{lines}"
+    );
+    let distinct_pids: std::collections::BTreeSet<&str> = rows.iter().map(|(p, _)| *p).collect();
+    assert_eq!(
+        distinct_pids.len(),
+        3,
+        "expected exactly 3 PIDs (A, B, C) across dynamic ordinary db + benign param suite:\n{lines}"
+    );
+
+    // Also verify CollectionScope::PerWorker inventory preserves clean-worker isolation for all
+    // three dynamic ordinary db patterns (direct, fixture, helper) on both 1w and 2w!
+    let mut pw_conftest = base_conftest;
+    pw_conftest.push_str(concat!(
+        "\ndef pytest_collection_finish(session):\n",
+        "    session.config._seen_items = len(session.items)\n",
+    ));
+    write_rel(&repo, "tests/conftest.py", &pw_conftest);
+
+    for workers in [1usize, 2] {
+        let _ = fs::remove_file(&pid_log);
+        let pw_cfg = RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(workers),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache.clone()),
+            sqlite_template: false,
+            test_timeout_secs: 60,
+            ..RunConfig::default()
+        };
+        let rep = execute_cold_run(&pw_cfg)
+            .await
+            .expect("PerWorker dynamic db run");
+        assert_eq!(
+            rep.schedule_diagnostics
+                .as_ref()
+                .expect("schedule_diagnostics")
+                .collection_hook_scope,
+            CollectionScope::PerWorker,
+            "expected CollectionScope::PerWorker ({workers}w)"
+        );
+        assert_eq!(
+            rep.exit_code, 0,
+            "PerWorker {workers}w dynamic ordinary db run failed: {:?}",
+            rep.results
+        );
+        assert_eq!(rep.verdict, ExecVerdict::Pass);
+        assert_eq!(rep.passed, 9);
+        assert_eq!(rep.worker_restarts, 0);
+        if workers == 1 {
+            // On 1w, the 2 statically-dynamic files (`test_dyn_direct`, `test_dyn_fixture`)
+            // each claim a clean worker (<= 2 PIDs total), while `test_benign_param`,
+            // `test_dyn_helper`, and all 3 pure-tx files reuse those workers with ZERO extra recycles.
+            let pw_lines = fs::read_to_string(&pid_log).expect("read PerWorker pid log");
+            let pw_pids: std::collections::BTreeSet<&str> = pw_lines
+                .lines()
+                .map(|l| l.split('|').next().expect("pid"))
+                .collect();
+            assert!(
+                pw_pids.len() <= 2,
+                "PerWorker 1w must not trigger extra recycles for pure-tx or benign param files:\n{pw_lines}"
+            );
+        }
+    }
+}

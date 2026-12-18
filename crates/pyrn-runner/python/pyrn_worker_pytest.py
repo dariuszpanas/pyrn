@@ -1347,6 +1347,184 @@ _PYTEST_DJANGO_INTERNAL_BLOCKER_CONSUMERS = frozenset({
     "_django_setup_unittest",
     "_django_db_helper",
 })
+_SAFE_REQUEST_ATTRS = frozenset({
+    "param",
+    "param_index",
+    "fixturename",
+    "scope",
+    "cls",
+    "module",
+    "function",
+    "fspath",
+    "path",
+    "keywords",
+    "config",
+    "node",
+})
+_SINGLE_LOAD_REQUEST_OPS = frozenset({
+    "LOAD_FAST",
+    "LOAD_FAST_BORROW",
+    "LOAD_FAST_CHECK",
+})
+_PAIR_LOAD_REQUEST_OPS = frozenset({
+    "LOAD_FAST_LOAD_FAST",
+    "LOAD_FAST_BORROW_LOAD_FAST_BORROW",
+    "STORE_FAST_LOAD_FAST",
+})
+_OPAQUE_REQUEST_NAMES = frozenset({
+    "getfixturevalue",
+    "_get_active_fixturedef",
+    "eval",
+    "exec",
+    "_getframe",
+})
+_INTERNAL_DYNAMIC_REQUEST_PREFIXES = (
+    "_pytest.",
+    "pytest_django.",
+    "pyrn_worker",
+)
+_FUNC_DYNAMIC_REQUEST_CACHE: dict[CodeType, bool] = {}
+
+
+def _func_is_internal_fixture(func: Any) -> bool:
+    mod = getattr(func, "__module__", None)
+    if not isinstance(mod, str) or not mod:
+        return False
+    return mod in ("_pytest", "pytest_django") or mod.startswith(
+        _INTERNAL_DYNAMIC_REQUEST_PREFIXES
+    )
+
+
+def _code_may_call_getfixturevalue(code: CodeType) -> bool:
+    """Deterministically check whether `code` may call `request.getfixturevalue(...)`.
+
+    Returns `False` only when `request` is provably limited to direct reads of
+    benign metadata attributes (`_SAFE_REQUEST_ATTRS`), so benign fixtures like
+    `request.param` or `request.node` do not trigger false recycles while any
+    direct, aliased, helper-delegated, wrapper-forwarded, or closure-captured
+    use of `request` conservatively returns `True`.
+    """
+    cached = _FUNC_DYNAMIC_REQUEST_CACHE.get(code)
+    if cached is not None:
+        return cached
+
+    def _compute(root_code: CodeType) -> bool:
+        import dis
+
+        stack: list[CodeType] = [root_code]
+        while stack:
+            cur = stack.pop()
+            if _OPAQUE_REQUEST_NAMES.intersection(cur.co_names):
+                return True
+            for const in cur.co_consts:
+                if type(const) is CodeType:
+                    stack.append(const)
+
+        if "request" in root_code.co_cellvars or "request" in root_code.co_freevars:
+            return True
+
+        if "request" not in root_code.co_varnames:
+            return True
+
+        instrs = list(dis.get_instructions(root_code))
+        n = len(instrs)
+        for idx, ins in enumerate(instrs):
+            argval = ins.argval
+            if ins.opname == "LOAD_GLOBAL" and argval == "locals":
+                return True
+            touches_request = argval == "request" or (
+                isinstance(argval, tuple) and "request" in argval
+            )
+            if not touches_request:
+                continue
+            next_ins = instrs[idx + 1] if idx + 1 < n else None
+            safe_next_attr = (
+                next_ins is not None
+                and not next_ins.is_jump_target
+                and next_ins.opname == "LOAD_ATTR"
+                and next_ins.argval in _SAFE_REQUEST_ATTRS
+            )
+            if (
+                ins.opname in _SINGLE_LOAD_REQUEST_OPS
+                and argval == "request"
+                and safe_next_attr
+            ):
+                continue
+            if (
+                ins.opname in _PAIR_LOAD_REQUEST_OPS
+                and isinstance(argval, tuple)
+                and len(argval) == 2
+                and argval[0] != "request"
+                and argval[1] == "request"
+                and safe_next_attr
+            ):
+                continue
+            return True
+        return False
+
+    result = _compute(code)
+    if len(_FUNC_DYNAMIC_REQUEST_CACHE) >= 4096:
+        _FUNC_DYNAMIC_REQUEST_CACHE.clear()
+    _FUNC_DYNAMIC_REQUEST_CACHE[code] = result
+    return result
+
+
+def _func_may_call_getfixturevalue(func: Any) -> bool:
+    """Walk every `__wrapped__` layer and fail closed on uninspectable callables."""
+    if func is None:
+        return False
+    seen: set[int] = set()
+    cur: Any = func
+    for _ in range(32):
+        if cur is None or id(cur) in seen:
+            return True
+        seen.add(id(cur))
+        code = getattr(cur, "__code__", None)
+        if type(code) is not CodeType:
+            return True
+        if _code_may_call_getfixturevalue(code):
+            return True
+        next_wrapped = getattr(cur, "__wrapped__", None)
+        if next_wrapped is None:
+            return False
+        cur = next_wrapped
+    return True
+
+
+def _item_may_dynamically_request_django_db(item: Any) -> bool:
+    """Return True if `item` or an active non-internal fixture may dynamically request fixtures."""
+    fi = getattr(item, "_fixtureinfo", None)
+    if fi is None:
+        return False
+    item_argnames = getattr(fi, "argnames", ()) or ()
+    if "request" in item_argnames:
+        obj = getattr(item, "obj", None)
+        if obj is None or _func_may_call_getfixturevalue(obj):
+            return True
+    n2fd = getattr(fi, "name2fixturedefs", None)
+    if not isinstance(n2fd, dict):
+        return False
+    fnames = getattr(item, "fixturenames", ()) or ()
+    seen_fdefs: set[int] = set()
+    for fname in fnames:
+        fdefs = n2fd.get(fname)
+        if not fdefs:
+            continue
+        for fd in reversed(fdefs):
+            fd_id = id(fd)
+            fd_args = getattr(fd, "argnames", ()) or ()
+            if fd_id not in seen_fdefs:
+                seen_fdefs.add(fd_id)
+                if "request" in fd_args:
+                    func = getattr(fd, "func", None)
+                    if func is None or (
+                        not _func_is_internal_fixture(func)
+                        and _func_may_call_getfixturevalue(func)
+                    ):
+                        return True
+            if fname not in fd_args:
+                break
+    return False
 
 
 def _django_runtime_active() -> bool:
@@ -1463,6 +1641,8 @@ def _item_needs_unflushed_django_db(item: Any, *, allow_ambiguous_db: bool = Tru
                 return True
         if "django_db_blocker" in fnames and _item_explicitly_uses_django_db_blocker(item):
             return True
+    if allow_ambiguous_db and _item_may_dynamically_request_django_db(item):
+        return True
     return False
 
 
