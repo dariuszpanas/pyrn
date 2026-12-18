@@ -339,6 +339,7 @@ def _without_migration_call_monitoring() -> Any:
     session_blocked = bool(callable(session_blocked_fn) and session_blocked_fn())
     tainted_capture_fn = getattr(active, "has_tainted_capture", None)
     tainted_capture = bool(callable(tainted_capture_fn) and tainted_capture_fn())
+    before = getattr(active, "_taint_events", 0)
     suspend = getattr(active, "suspend_call_monitoring", None)
     resume = getattr(active, "resume_call_monitoring", None)
     if callable(suspend):
@@ -352,6 +353,11 @@ def _without_migration_call_monitoring() -> Any:
     try:
         yield state
     finally:
+        # Even when CAS is blocked for this session, an audit/env taint recorded during
+        # migration (e.g. reading an external file not fingerprinted by `_sqlite_template_key`)
+        # must still suppress SQLite template publication so later runs never clone stale rows.
+        if getattr(active, "_taint_events", 0) > before:
+            state[0] = False
         if callable(resume):
             resume()
 

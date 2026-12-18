@@ -2511,9 +2511,13 @@ try:
                 assert peek_call_cb(slot) is None, blocker
                 ext_mig_dep.spin(10)
                 assert counts["call"] == 0, blocker
-                # Even if a migration records a taint event, a cache-blocked session keeps snapshots.
-                tracer._taint_events += 1
             assert mig_state == [True], (blocker, mig_state)
+            # If the migration itself records a taint event while tracing stays active,
+            # suppress the SQLite template snapshot so un-fingerprinted inputs cannot go stale.
+            with pyrn_worker._without_migration_call_monitoring() as mig_state:
+                assert peek_call_cb(slot) is None, blocker
+                tracer._taint_events += 1
+            assert mig_state == [False], (blocker, mig_state)
         finally:
             trace_mod._UNVERIFIED_AUDIT_CALLBACK = orig_unverified
             trace_mod._AUDIT_HOOK_INSTALLED = orig_audit_installed
@@ -2587,8 +2591,6 @@ async fn cache_blocked_tia_cache_django_suspends_migration_call_keeps_templates_
     };
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
-    let external_note = tmp.path().join("external_mig_note.txt");
-    fs::write(&external_note, "ext-v1\n").expect("write external note");
 
     write_rel(
         &repo,
@@ -2624,15 +2626,13 @@ class Item(models.Model):
 "#,
     );
     write_rel(&repo, "shop/migrations/__init__.py", "");
+    write_rel(&repo, "shop/migrations/0001_seed.sql", "seed-v1\n");
     write_rel(
         &repo,
         "shop/migrations/0001_initial.py",
-        &format!(
-            r#"import os
+        r#"import os
 import sys
 from django.db import migrations, models
-
-EXTERNAL_NOTE = {note:?}
 
 def _peek_cb(slot, event):
     prev = sys.monitoring.register_callback(slot, event, None)
@@ -2648,17 +2648,16 @@ def _run_seed(apps, schema_editor):
         call_cb = _peek_cb(slot, ev.CALL)
         ret_cb = _peek_cb(slot, ev.PY_RETURN)
         res_cb = _peek_cb(slot, ev.PY_RESUME)
-        state = f"call={{call_cb is not None}},ret={{ret_cb is not None}},res={{res_cb is not None}}"
+        state = f"call={call_cb is not None},ret={ret_cb is not None},res={res_cb is not None}"
     else:
         state = "tool=none"
     expected = os.environ.get("PYRN_EXPECT_MIG_STATE")
     if expected is not None:
-        assert state == expected, f"expected {{expected!r}} during migration, got {{state!r}}"
-    # Reading a file outside the repo records a migration taint event whenever tracing is active.
-    with open(EXTERNAL_NOTE, encoding="utf-8") as fh:
+        assert state == expected, f"expected {expected!r} during migration, got {state!r}"
+    with open("shop/migrations/0001_seed.sql", encoding="utf-8") as fh:
         note = fh.read().strip()
     with schema_editor.connection.cursor() as cur:
-        cur.execute("INSERT INTO shop_item (title) VALUES (%s)", [f"{{note}}:{{state}}"])
+        cur.execute("INSERT INTO shop_item (title) VALUES (%s)", [f"{note}:{state}"])
 
 class Migration(migrations.Migration):
     initial = True
@@ -2674,8 +2673,6 @@ class Migration(migrations.Migration):
         migrations.RunPython(_run_seed),
     ]
 "#,
-            note = external_note.to_string_lossy()
-        ),
     );
     write_rel(
         &repo,
@@ -2693,7 +2690,7 @@ from shop.models import Item
 @pytest.mark.django_db
 def test_seeded_{idx}():
     titles = list(Item.objects.values_list("title", flat=True))
-    assert len(titles) == 1 and titles[0].startswith("ext-v1:"), titles
+    assert len(titles) == 1 and titles[0].startswith("seed-v1:"), titles
 "#
             ),
         );
@@ -2742,7 +2739,7 @@ def test_seeded_{idx}():
 
     // 2. Explicit `--trace` on the same cache-blocked session keeps tracing active, yet
     //    `has_cacheable_migration_capture()` MUST still suspend CALL during migrations AND keep
-    //    publishing/cloning SQLite templates despite migration `_taint_events`.
+    //    publishing/cloning SQLite templates when the migration records no taint events.
     let explicit_cache = tmp.path().join("cache_tr");
     tia_opts.run.cache_dir = Some(explicit_cache.clone());
     tia_opts.run.trace = true;
@@ -3352,4 +3349,164 @@ def test_dynamic_asset(pytestconfig):
             "{mode}: test_b_target.py must run and fail on asset_b.txt change: {outcomes:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn cache_blocked_explicit_trace_migration_external_read_suppresses_stale_sqlite_template() {
+    let Some(python) = django_python_312() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let external_seed = tmp.path().join("external_seed.txt");
+    fs::write(&external_seed, "ext-v1\n").expect("write external seed");
+
+    write_rel(
+        &repo,
+        "pytest.ini",
+        "[pytest]\nDJANGO_SETTINGS_MODULE = settings\n",
+    );
+    write_rel(
+        &repo,
+        "settings.py",
+        r#"SECRET_KEY = "test-secret-key"
+USE_TZ = True
+INSTALLED_APPS = ["shop"]
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": ":memory:",
+    }
+}
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+"#,
+    );
+    write_rel(&repo, "shop/__init__.py", "");
+    write_rel(
+        &repo,
+        "shop/models.py",
+        r#"from django.db import models
+
+class Item(models.Model):
+    title = models.CharField(max_length=128)
+
+    class Meta:
+        app_label = "shop"
+"#,
+    );
+    write_rel(&repo, "shop/migrations/__init__.py", "");
+    write_rel(
+        &repo,
+        "shop/migrations/0001_initial.py",
+        &format!(
+            r#"import sys
+from django.db import migrations, models
+
+EXTERNAL_SEED = {seed:?}
+
+def _peek_cb(slot, event):
+    prev = sys.monitoring.register_callback(slot, event, None)
+    if prev is not None:
+        sys.monitoring.register_callback(slot, event, prev)
+    return prev
+
+def _run_external_seed(apps, schema_editor):
+    slots = [i for i in range(6) if sys.monitoring.get_tool(i) == "pyrn-worker-tia"]
+    assert slots, "explicit --trace must keep tracer installed"
+    slot = slots[0]
+    ev = sys.monitoring.events
+    assert _peek_cb(slot, ev.CALL) is None, "cache-blocked session must still suspend CALL during migration"
+    with open(EXTERNAL_SEED, encoding="utf-8") as fh:
+        title = fh.read().strip()
+    with schema_editor.connection.cursor() as cur:
+        cur.execute("INSERT INTO shop_item (title) VALUES (%s)", [title])
+
+class Migration(migrations.Migration):
+    initial = True
+    dependencies = []
+    operations = [
+        migrations.CreateModel(
+            name="Item",
+            fields=[
+                ("id", models.BigAutoField(auto_created=True, primary_key=True, serialize=False)),
+                ("title", models.CharField(max_length=128)),
+            ],
+        ),
+        migrations.RunPython(_run_external_seed),
+    ]
+"#,
+            seed = external_seed.to_string_lossy()
+        ),
+    );
+    write_rel(
+        &repo,
+        "conftest.py",
+        "import sys\nsys.addaudithook(lambda event, args: None)\n",
+    );
+    write_rel(
+        &repo,
+        "tests/test_ext_seed.py",
+        r#"import pytest
+from shop.models import Item
+
+@pytest.mark.django_db
+def test_external_seed_rows():
+    titles = list(Item.objects.values_list("title", flat=True))
+    assert titles == ["ext-v1"], titles
+"#,
+    );
+
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            cache_dir: Some(tmp.path().join("cache_ext")),
+            workers: Some(1),
+            sqlite_template: true,
+            trace: true,
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    // Run 1: migration runs with CALL suspended (`unverified_audit_callback`), records
+    // `dynamic:external_file_read` via the audit hook, and MUST suppress SQLite template publication.
+    let run1 = execute_unified_run(&opts).await.expect("run 1");
+    assert_eq!(run1.report.exit_code, 0, "{:?}", run1.report.results);
+    assert!(run1.report.unverified_audit_callback);
+    assert_eq!(run1.cache_seeded, 0);
+    let tr1 = run1
+        .report
+        .traces
+        .iter()
+        .find(|t| t.nodeid == "tests/test_ext_seed.py::test_external_seed_rows")
+        .expect("trace for test_external_seed_rows");
+    assert!(
+        tr1.taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:external_file_read"),
+        "expected migration external read taint in trace: {tr1:?}"
+    );
+
+    // Run 2 (external file unchanged): must NOT reuse a SQLite template from Run 1.
+    let run2 = execute_unified_run(&opts).await.expect("run 2");
+    assert_eq!(run2.report.exit_code, 0, "{:?}", run2.report.results);
+    assert_eq!(
+        run2.report.db_template_hits, 0,
+        "tainted migration in cache-blocked explicit --trace run must not publish a SQLite template: {:?}",
+        run2.report
+    );
+
+    // Run 3 (external file modified): must re-run migration and fail instead of falsely passing
+    // on stale rows cloned from a cached SQLite template.
+    fs::write(&external_seed, "ext-v2\n").expect("update external seed");
+    let run3 = execute_unified_run(&opts).await.expect("run 3");
+    assert_eq!(run3.report.db_template_hits, 0, "{:?}", run3.report);
+    assert_eq!(run3.report.tests_cached, 0, "{:?}", run3.report.results);
+    assert_eq!(
+        run3.report.failed, 1,
+        "changing external file read by RunPython migration must cause test failure: {:?}",
+        run3.report.results
+    );
 }
