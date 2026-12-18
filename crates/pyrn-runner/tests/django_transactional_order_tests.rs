@@ -80,15 +80,63 @@ fn find_file_recursive(dir: &Path, filename: &str) -> Option<PathBuf> {
     None
 }
 
-fn write_simulated_django_repo(root: &Path, state_dir: &Path, log_path: Option<&Path>) {
+fn clear_exec_log(log_dir: &Path) {
+    let _ = fs::remove_dir_all(log_dir);
+    fs::create_dir_all(log_dir).expect("recreate exec log dir");
+}
+
+fn read_exec_logs_by_pid(log_dir: &Path) -> BTreeMap<String, Vec<(u128, String, String)>> {
+    let mut by_pid: BTreeMap<String, Vec<(u128, String, String)>> = BTreeMap::new();
+    let entries = fs::read_dir(log_dir).expect("read exec log dir");
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("log") {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("read per-pid exec log");
+        for line in content.lines() {
+            let parts: Vec<&str> = line.split('|').collect();
+            assert_eq!(parts.len(), 4, "malformed log line in {path:?}: {line:?}");
+            let ts_ns: u128 = parts[0].parse().expect("parse perf_counter_ns");
+            by_pid.entry(parts[1].to_owned()).or_default().push((
+                ts_ns,
+                parts[2].to_owned(),
+                parts[3].to_owned(),
+            ));
+        }
+    }
+    by_pid
+}
+
+fn read_exec_log(log_dir: &Path) -> Vec<(String, String, String)> {
+    let mut rows: Vec<(u128, String, usize, String, String)> = Vec::new();
+    for (pid, events) in read_exec_logs_by_pid(log_dir) {
+        for (line_idx, (ts_ns, kind, nodeid)) in events.into_iter().enumerate() {
+            rows.push((ts_ns, pid.clone(), line_idx, kind, nodeid));
+        }
+    }
+    rows.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    rows.into_iter()
+        .map(|(_, pid, _, kind, nodeid)| (pid, kind, nodeid))
+        .collect()
+}
+
+fn write_simulated_django_repo(root: &Path, state_dir: &Path, log_dir: Option<&Path>) {
     fs::create_dir_all(state_dir).expect("create state dir");
+    if let Some(dir) = log_dir {
+        fs::create_dir_all(dir).expect("create log dir");
+    }
     write_rel(
         root,
         "pytest.ini",
         "[pytest]\ntestpaths = tests\nmarkers =\n    django_db: simulate pytest-django database access\n",
     );
     let state_literal = format!("{:?}", state_dir.to_string_lossy());
-    let log_literal = log_path
+    let log_literal = log_dir
         .map(|p| format!("{:?}", p.to_string_lossy()))
         .unwrap_or_else(|| "None".to_owned());
     write_rel(
@@ -97,19 +145,22 @@ fn write_simulated_django_repo(root: &Path, state_dir: &Path, log_path: Option<&
         &format!(
             concat!(
                 "import os\n",
+                "import time\n",
                 "from pathlib import Path\n",
                 "import pytest\n\n",
                 "# Simulated per-worker SQLite DB state stored outside conftest globals so\n",
                 "# warm-daemon conftest-state checks do not mask worker-recycle behavior.\n",
                 "_STATE_DIR = {state_literal}\n",
-                "_LOG_PATH = {log_literal}\n\n",
+                "_LOG_DIR = {log_literal}\n\n",
                 "def _flushed_marker():\n",
                 "    return Path(_STATE_DIR) / f'pid_{{os.getpid()}}.flushed'\n\n",
                 "def _record(kind, nodeid):\n",
-                "    if _LOG_PATH is None:\n",
+                "    if _LOG_DIR is None:\n",
                 "        return\n",
-                "    with Path(_LOG_PATH).open('a', encoding='utf-8') as fh:\n",
-                "        fh.write(f'{{os.getpid()}}|{{kind}}|{{nodeid}}\\n')\n\n",
+                "    log_dir = Path(_LOG_DIR)\n",
+                "    log_dir.mkdir(parents=True, exist_ok=True)\n",
+                "    with (log_dir / f'pid_{{os.getpid()}}.log').open('a', encoding='utf-8') as fh:\n",
+                "        fh.write(f'{{time.perf_counter_ns()}}|{{os.getpid()}}|{{kind}}|{{nodeid}}\\n')\n\n",
                 "def _is_tx_item(item):\n",
                 "    marker = item.get_closest_marker('django_db')\n",
                 "    is_tx = 'transactional_db' in getattr(item, 'fixturenames', ())\n",
@@ -254,8 +305,8 @@ async fn failed_first_transactional_unit_recycles_worker_before_ordinary_django_
     let repo = tmp.path().join("repo");
     let cache = tmp.path().join("cache");
     let state_dir = tmp.path().join("db_state");
-    let log_path = tmp.path().join("exec_log.txt");
-    write_simulated_django_repo(&repo, &state_dir, Some(&log_path));
+    let log_dir = tmp.path().join("exec_log");
+    write_simulated_django_repo(&repo, &state_dir, Some(&log_dir));
 
     // Run 1: transactional file fails so `last_failed.json` records it for `--ff`.
     write_rel(
@@ -290,7 +341,7 @@ async fn failed_first_transactional_unit_recycles_worker_before_ordinary_django_
         "tests/test_rollout_seed_fixture.py",
         "import pytest\n\n@pytest.mark.django_db(transaction=True)\ndef test_tx_flushes():\n    assert True\n",
     );
-    let _ = fs::remove_file(&log_path);
+    clear_exec_log(&log_dir);
 
     let mut ff_cfg = base_cfg;
     ff_cfg.failed_first = true;
@@ -299,18 +350,15 @@ async fn failed_first_transactional_unit_recycles_worker_before_ordinary_django_
     assert_eq!(rep2.verdict, ExecVerdict::Pass);
     assert_eq!(rep2.passed, 2);
 
-    let lines: Vec<String> = fs::read_to_string(&log_path)
-        .expect("read exec log")
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    assert_eq!(lines.len(), 2, "unexpected exec log: {lines:?}");
-    let first: Vec<&str> = lines[0].split('|').collect();
-    let second: Vec<&str> = lines[1].split('|').collect();
-    assert_eq!(first[1], "tx", "expected --ff to run transactional first");
-    assert_eq!(second[1], "ord", "expected ordinary test to run second");
+    let entries = read_exec_log(&log_dir);
+    assert_eq!(entries.len(), 2, "unexpected exec log: {entries:?}");
+    assert_eq!(
+        entries[0].1, "tx",
+        "expected --ff to run transactional first"
+    );
+    assert_eq!(entries[1].1, "ord", "expected ordinary test to run second");
     assert_ne!(
-        first[0], second[0],
+        entries[0].0, entries[1].0,
         "supervisor must recycle worker into a fresh PID between --ff transactional and ordinary django_db units"
     );
 }
@@ -324,8 +372,8 @@ async fn mixed_django_file_recycles_worker_after_transactional_unit_while_pure_t
     let repo = tmp.path().join("repo");
     let cache = tmp.path().join("cache");
     let state_dir = tmp.path().join("db_state");
-    let log_path = tmp.path().join("mixed_exec_log.txt");
-    write_simulated_django_repo(&repo, &state_dir, Some(&log_path));
+    let log_dir = tmp.path().join("mixed_exec_log");
+    write_simulated_django_repo(&repo, &state_dir, Some(&log_dir));
 
     // Run 1: pure transactional file fails so `--ff` puts it ahead of the mixed file on Run 2.
     write_rel(
@@ -375,7 +423,7 @@ async fn mixed_django_file_recycles_worker_after_transactional_unit_while_pure_t
         "tests/test_pure_tx_first.py",
         "import pytest\n\n@pytest.mark.django_db(transaction=True)\ndef test_tx_first():\n    assert True\n",
     );
-    let _ = fs::remove_file(&log_path);
+    clear_exec_log(&log_dir);
 
     let mut ff_cfg = base_cfg;
     ff_cfg.failed_first = true;
@@ -388,31 +436,27 @@ async fn mixed_django_file_recycles_worker_after_transactional_unit_while_pure_t
     assert_eq!(rep2.verdict, ExecVerdict::Pass);
     assert_eq!(rep2.passed, 4);
 
-    let entries: Vec<Vec<String>> = fs::read_to_string(&log_path)
-        .expect("read mixed exec log")
-        .lines()
-        .map(|l| l.split('|').map(str::to_owned).collect())
-        .collect();
+    let entries = read_exec_log(&log_dir);
     assert_eq!(entries.len(), 4, "unexpected mixed exec log: {entries:?}");
-    assert_eq!(entries[0][1], "tx");
-    assert!(entries[0][2].ends_with("test_tx_first"));
-    assert_eq!(entries[1][1], "ord");
-    assert!(entries[1][2].ends_with("test_mixed_ord"));
-    assert_eq!(entries[2][1], "tx");
-    assert!(entries[2][2].ends_with("test_mixed_tx"));
-    assert_eq!(entries[3][1], "tx");
-    assert!(entries[3][2].ends_with("test_tx_last"));
+    assert_eq!(entries[0].1, "tx");
+    assert!(entries[0].2.ends_with("test_tx_first"));
+    assert_eq!(entries[1].1, "ord");
+    assert!(entries[1].2.ends_with("test_mixed_ord"));
+    assert_eq!(entries[2].1, "tx");
+    assert!(entries[2].2.ends_with("test_mixed_tx"));
+    assert_eq!(entries[3].1, "tx");
+    assert!(entries[3].2.ends_with("test_tx_last"));
 
     assert_ne!(
-        entries[0][0], entries[1][0],
+        entries[0].0, entries[1].0,
         "mixed file after a transactional unit must recycle into a fresh worker PID"
     );
     assert_eq!(
-        entries[1][0], entries[2][0],
+        entries[1].0, entries[2].0,
         "ordinary and transactional tests within the same mixed file share one unit/PID"
     );
     assert_eq!(
-        entries[2][0], entries[3][0],
+        entries[2].0, entries[3].0,
         "pure transactional file after a mixed file should reuse the worker without recycling"
     );
 }
@@ -426,8 +470,8 @@ async fn warm_daemon_recycles_transactional_worker_before_subsequent_ordinary_dj
     let repo = tmp.path().join("repo");
     let cache = tmp.path().join("cache");
     let state_dir = tmp.path().join("db_state");
-    let log_path = tmp.path().join("daemon_log.txt");
-    write_simulated_django_repo(&repo, &state_dir, Some(&log_path));
+    let log_dir = tmp.path().join("daemon_log");
+    write_simulated_django_repo(&repo, &state_dir, Some(&log_dir));
 
     write_rel(
         &repo,
@@ -518,32 +562,28 @@ async fn warm_daemon_recycles_transactional_worker_before_subsequent_ordinary_dj
     let r5 = run5.expect("daemon run 5");
     assert_eq!(r5.exit_code, 0, "daemon run 5 failed: {:?}", r5.results);
 
-    let entries: Vec<Vec<String>> = fs::read_to_string(&log_path)
-        .expect("read daemon log")
-        .lines()
-        .map(|l| l.split('|').map(str::to_owned).collect())
-        .collect();
+    let entries = read_exec_log(&log_dir);
     assert_eq!(entries.len(), 6, "unexpected daemon log: {entries:?}");
-    assert_eq!(entries[0][1], "tx");
-    assert_eq!(entries[1][1], "ord");
-    assert_eq!(entries[2][1], "tx");
-    assert_eq!(entries[3][1], "ord");
-    assert_eq!(entries[4][1], "tx");
-    assert_eq!(entries[5][1], "tx");
+    assert_eq!(entries[0].1, "tx");
+    assert_eq!(entries[1].1, "ord");
+    assert_eq!(entries[2].1, "tx");
+    assert_eq!(entries[3].1, "ord");
+    assert_eq!(entries[4].1, "tx");
+    assert_eq!(entries[5].1, "tx");
     assert_ne!(
-        entries[0][0], entries[1][0],
+        entries[0].0, entries[1].0,
         "warm daemon must recycle transactional worker before serving ordinary django_db run"
     );
     assert_eq!(
-        entries[1][0], entries[2][0],
+        entries[1].0, entries[2].0,
         "pure transactional run after ordinary run reuses warm worker"
     );
     assert_ne!(
-        entries[2][0], entries[3][0],
+        entries[2].0, entries[3].0,
         "warm daemon must recycle transactional worker before serving mixed django_db run"
     );
     assert_eq!(
-        entries[3][0], entries[4][0],
+        entries[3].0, entries[4].0,
         "mixed run executes ordinary and transactional tests in one worker"
     );
     // Daemon housekeeping must not retire the pool between runs; recycles on runs 2 and 4 must
@@ -553,7 +593,7 @@ async fn warm_daemon_recycles_transactional_worker_before_subsequent_ordinary_dj
     assert_eq!(r4.pool_ready_ms, 0);
     assert_eq!(r5.pool_ready_ms, 0);
     assert_eq!(
-        entries[4][0], entries[5][0],
+        entries[4].0, entries[5].0,
         "pure transactional run after mixed run reuses warm worker without recycling"
     );
 }
@@ -567,8 +607,8 @@ async fn per_worker_inventory_recycles_flushed_worker_before_subsequent_mixed_dj
     let repo = tmp.path().join("repo");
     let cache = tmp.path().join("cache");
     let state_dir = tmp.path().join("db_state");
-    let log_path = tmp.path().join("per_worker_log.txt");
-    write_simulated_django_repo(&repo, &state_dir, Some(&log_path));
+    let log_dir = tmp.path().join("per_worker_log");
+    write_simulated_django_repo(&repo, &state_dir, Some(&log_dir));
 
     // Append a cross-item `pytest_collection_finish` hook so discovery selects
     // `CollectionScope::PerWorker` (full inventory sharding across workers).
@@ -644,17 +684,28 @@ async fn per_worker_inventory_recycles_flushed_worker_before_subsequent_mixed_dj
     assert_eq!(rep.passed, 9);
 
     // Every mixed file's ordinary test must run on a distinct clean PID (3 mixed files => >=3 PIDs
-    // across 2 workers, proving a flushed worker recycled before running the 3rd mixed file!).
-    let entries: Vec<Vec<String>> = fs::read_to_string(&log_path)
-        .expect("read per_worker log")
-        .lines()
-        .map(|l| l.split('|').map(str::to_owned).collect())
-        .collect();
+    // across 2 workers, proving a flushed worker recycled before running the 3rd mixed file!), and
+    // within each PID no ordinary test may ever follow a transactional test.
+    let by_pid = read_exec_logs_by_pid(&log_dir);
+    for (pid, events) in &by_pid {
+        let mut saw_tx = false;
+        for (_, kind, nodeid) in events {
+            if kind == "tx" {
+                saw_tx = true;
+            } else if kind == "ord" {
+                assert!(
+                    !saw_tx,
+                    "ordinary test {nodeid} ran after a transactional test on pid {pid}: {events:?}"
+                );
+            }
+        }
+    }
+    let entries = read_exec_log(&log_dir);
     assert_eq!(entries.len(), 9, "unexpected per_worker log: {entries:?}");
     let mixed_ord_pids: std::collections::BTreeSet<&str> = entries
         .iter()
-        .filter(|e| e[1] == "ord" && e[2].contains("test_mixed_"))
-        .map(|e| e[0].as_str())
+        .filter(|e| e.1 == "ord" && e.2.contains("test_mixed_"))
+        .map(|e| e.0.as_str())
         .collect();
     assert_eq!(
         mixed_ord_pids.len(),

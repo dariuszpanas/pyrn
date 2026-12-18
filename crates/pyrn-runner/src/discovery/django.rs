@@ -787,7 +787,10 @@ impl<'a> TransactionalDjangoFinder<'a> {
         if self.in_class || self.in_function {
             return;
         }
-        if target_name == "pytest_generate_tests" {
+        if matches!(
+            target_name,
+            "pytest_generate_tests" | "pytest_pycollect_makeitem"
+        ) {
             self.has_unprovable_collection = true;
         }
         if self.is_django_db_mark_ref(value) {
@@ -1050,9 +1053,12 @@ impl<'a> TransactionalDjangoFinder<'a> {
         if !has_tx {
             return TransactionalDjangoClassification::default();
         }
-        // Dynamic collection/parametrization hooks (`pytest_generate_tests`, `from ... import *`,
-        // top-level `exec`/`eval`/`setattr`) can inject ordinary tests, ordinary marks, or direct
-        // parameter overrides of fixtures, so never prove `all_tests_transactional = true`.
+        // Dynamic or nested collection/parametrization constructs (nested classes,
+        // `pytest_generate_tests`, `pytest_pycollect_makeitem`, `from ... import *`, `__test__`,
+        // dynamic `test*`/`Test*` bindings, metaclasses, and module/class-level
+        // `exec`/`eval`/`setattr`/`globals`/`locals`/`vars`/`type(...)`) can inject ordinary
+        // tests, ordinary marks, or direct fixture overrides, so never prove
+        // `all_tests_transactional = true`.
         if self.has_unprovable_collection {
             return TransactionalDjangoClassification {
                 has_transactional_django_db: true,
@@ -1090,9 +1096,11 @@ impl<'a> TransactionalDjangoFinder<'a> {
             } => {
                 if *direct_tx_base
                     || (*direct_tx_mark
+                        && !*has_conditional_members
                         && !*has_ordinary_method_override
                         && !self.has_explicit_ordinary_django_db_mark)
                     || (!*has_non_object_bases
+                        && !*has_conditional_members
                         && !self.has_dynamic_class_fixture
                         && self.roots_provably_transactional(unconditional_class_fixture_roots))
                 {
@@ -1110,6 +1118,139 @@ impl<'a> TransactionalDjangoFinder<'a> {
         TransactionalDjangoClassification {
             has_transactional_django_db: true,
             all_tests_transactional: all_tx,
+        }
+    }
+
+    fn is_unprovable_binding_name(&self, name: &str, in_class: bool) -> bool {
+        matches!(name, "pytest_generate_tests" | "pytest_pycollect_makeitem")
+            || matches_pytest_name_pattern(name, self.python_functions, "test_")
+            || matches_pytest_name_pattern(name, self.python_classes, "Test")
+            || (in_class && name.starts_with("test"))
+    }
+
+    fn is_obviously_non_callable_literal(expr: &Expr) -> bool {
+        matches!(
+            expr,
+            Expr::NoneLiteral(_)
+                | Expr::BooleanLiteral(_)
+                | Expr::NumberLiteral(_)
+                | Expr::StringLiteral(_)
+                | Expr::BytesLiteral(_)
+        )
+    }
+
+    fn visit_assign_target_subexprs(&mut self, target: &Expr) {
+        match target {
+            Expr::Subscript(sub) => {
+                self.visit_expr(&sub.value);
+                self.visit_expr(&sub.slice);
+            }
+            Expr::Attribute(attr) => {
+                self.visit_expr(&attr.value);
+            }
+            Expr::Tuple(tuple) => {
+                for elt in &tuple.elts {
+                    self.visit_assign_target_subexprs(elt);
+                }
+            }
+            Expr::List(list) => {
+                for elt in &list.elts {
+                    self.visit_assign_target_subexprs(elt);
+                }
+            }
+            Expr::Starred(starred) => {
+                self.visit_assign_target_subexprs(&starred.value);
+            }
+            _ => {}
+        }
+    }
+
+    fn check_assign_target(&mut self, target: &Expr, value: Option<&Expr>) {
+        if self.in_function {
+            return;
+        }
+        match target {
+            Expr::Name(n) => {
+                let name = n.id.as_str();
+                let is_pytest_hook =
+                    matches!(name, "pytest_generate_tests" | "pytest_pycollect_makeitem");
+                let is_test_alias = self.is_unprovable_binding_name(name, self.in_class)
+                    && (is_pytest_hook
+                        || value.is_none_or(|v| !Self::is_obviously_non_callable_literal(v)));
+                let is_opt_in_test_attr = name == "__test__"
+                    && value.is_none_or(|v| self.eval_flag_truthiness(v) != Some(false));
+                if is_test_alias || is_opt_in_test_attr {
+                    self.has_unprovable_collection = true;
+                }
+            }
+            Expr::Attribute(attr) => {
+                let name = attr.attr.as_str();
+                let is_test_attr = self.is_unprovable_binding_name(name, true)
+                    && value.is_none_or(|v| !Self::is_obviously_non_callable_literal(v));
+                let is_opt_in_test_attr = name == "__test__"
+                    && value.is_none_or(|v| self.eval_flag_truthiness(v) != Some(false));
+                if name == "pytestmark" || is_test_attr || is_opt_in_test_attr {
+                    self.has_unprovable_collection = true;
+                }
+            }
+            Expr::Tuple(tuple) => {
+                for elt in &tuple.elts {
+                    self.check_assign_target(elt, None);
+                }
+            }
+            Expr::List(list) => {
+                for elt in &list.elts {
+                    self.check_assign_target(elt, None);
+                }
+            }
+            Expr::Starred(starred) => {
+                self.check_assign_target(&starred.value, None);
+            }
+            _ => {}
+        }
+    }
+
+    fn is_pytestmark_target(target: &Expr) -> bool {
+        matches!(target, Expr::Name(n) if n.id.as_str() == "pytestmark")
+            || matches!(target, Expr::Attribute(attr) if attr.attr.as_str() == "pytestmark")
+    }
+
+    fn is_dynamic_collection_call(call: &ExprCall) -> bool {
+        match call.func.as_ref() {
+            Expr::Name(n) => match n.id.as_str() {
+                "exec" | "eval" | "setattr" | "globals" | "locals" | "vars" => true,
+                "type" => {
+                    call.arguments.args.len() >= 2
+                        || call
+                            .arguments
+                            .args
+                            .iter()
+                            .any(|a| matches!(a, Expr::Starred(_)))
+                        || call.arguments.keywords.iter().any(|k| k.arg.is_none())
+                }
+                _ => false,
+            },
+            Expr::Attribute(attr) => {
+                let is_builtins_call = matches!(
+                    attr.value.as_ref(),
+                    Expr::Name(base) if matches!(base.id.as_str(), "builtins" | "__builtins__")
+                ) && matches!(
+                    attr.attr.as_str(),
+                    "exec" | "eval" | "setattr" | "globals" | "locals" | "vars" | "type"
+                );
+                let is_pytestmark_mutation = (matches!(
+                    attr.value.as_ref(),
+                    Expr::Name(base) if base.id.as_str() == "pytestmark"
+                ) || matches!(
+                    attr.value.as_ref(),
+                    Expr::Attribute(parent) if parent.attr.as_str() == "pytestmark"
+                )) && matches!(
+                    attr.attr.as_str(),
+                    "append" | "extend" | "insert" | "pop" | "remove" | "clear"
+                );
+                is_builtins_call || is_pytestmark_mutation
+            }
+            _ => false,
         }
     }
 }
@@ -1153,22 +1294,55 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                 visitor::walk_stmt(self, stmt);
                 self.in_conditional = prev_cond;
             }
+            Stmt::For(for_stmt) => {
+                self.check_assign_target(&for_stmt.target, None);
+                let prev_cond = self.in_conditional;
+                self.in_conditional = true;
+                visitor::walk_stmt(self, stmt);
+                self.in_conditional = prev_cond;
+            }
+            Stmt::With(with_stmt) => {
+                for item in &with_stmt.items {
+                    if let Some(vars) = &item.optional_vars {
+                        self.check_assign_target(vars, None);
+                    }
+                }
+                let prev_cond = self.in_conditional;
+                self.in_conditional = true;
+                visitor::walk_stmt(self, stmt);
+                self.in_conditional = prev_cond;
+            }
+            Stmt::While(_) | Stmt::Try(_) | Stmt::Match(_) => {
+                let prev_cond = self.in_conditional;
+                self.in_conditional = true;
+                visitor::walk_stmt(self, stmt);
+                self.in_conditional = prev_cond;
+            }
+            Stmt::Import(imp) => {
+                if !self.in_function {
+                    for alias in &imp.names {
+                        let local = alias
+                            .asname
+                            .as_ref()
+                            .map(|a| a.as_str())
+                            .unwrap_or_else(|| alias.name.as_str().split('.').next().unwrap_or(""));
+                        if self.is_unprovable_binding_name(local, self.in_class) {
+                            self.has_unprovable_collection = true;
+                        }
+                    }
+                }
+            }
             Stmt::ImportFrom(imp) => {
                 for alias in &imp.names {
                     let orig = alias.name.as_str();
                     let local = alias.asname.as_ref().unwrap_or(&alias.name).as_str();
                     if orig == "*" {
-                        if !self.in_function && !self.in_class {
+                        if !self.in_function {
                             self.has_unprovable_collection = true;
                         }
                         continue;
                     }
-                    if !self.in_function
-                        && !self.in_class
-                        && (local == "pytest_generate_tests"
-                            || matches_pytest_name_pattern(local, self.python_functions, "test_")
-                            || matches_pytest_name_pattern(local, self.python_classes, "Test"))
-                    {
+                    if !self.in_function && self.is_unprovable_binding_name(local, self.in_class) {
                         self.has_unprovable_collection = true;
                     }
                     if orig == "django_db" {
@@ -1198,6 +1372,8 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                     self.visit_expr(&assign.value);
                 }
                 for target in &assign.targets {
+                    self.visit_assign_target_subexprs(target);
+                    self.check_assign_target(target, Some(&assign.value));
                     if let Expr::Name(n) = target {
                         let name = n.id.as_str();
                         if !self.in_class && !self.in_function && name == "pytestmark" {
@@ -1231,6 +1407,7 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                 }
             }
             Stmt::AnnAssign(assign) => {
+                self.visit_assign_target_subexprs(&assign.target);
                 if let Some(value) = &assign.value {
                     let is_plain_mark_alias = !self.in_class
                         && !self.in_function
@@ -1239,6 +1416,7 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                     if !is_plain_mark_alias {
                         self.visit_expr(value);
                     }
+                    self.check_assign_target(&assign.target, Some(value));
                     if let Expr::Name(n) = assign.target.as_ref() {
                         let name = n.id.as_str();
                         if !self.in_class && !self.in_function && name == "pytestmark" {
@@ -1271,7 +1449,25 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                     }
                 }
             }
+            Stmt::AugAssign(aug) => {
+                if !self.in_function {
+                    if Self::is_pytestmark_target(&aug.target) {
+                        self.has_unprovable_collection = true;
+                    }
+                    self.check_assign_target(&aug.target, None);
+                }
+                visitor::walk_stmt(self, stmt);
+            }
+            Stmt::Delete(del) => {
+                if !self.in_function && del.targets.iter().any(Self::is_pytestmark_target) {
+                    self.has_unprovable_collection = true;
+                }
+                visitor::walk_stmt(self, stmt);
+            }
             Stmt::ClassDef(cls) => {
+                if self.in_class || self.in_function {
+                    self.has_unprovable_collection = true;
+                }
                 for dec in &cls.decorator_list {
                     self.visit_expr(&dec.expression);
                 }
@@ -1292,10 +1488,17 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                     }
                     self.visit_expr(base);
                 }
+                let mut has_conditional_members = !cls.keywords().is_empty();
+                for kw in cls.keywords() {
+                    if kw.arg.as_deref() == Some("metaclass") {
+                        self.has_unprovable_collection = true;
+                    }
+                    self.visit_expr(&kw.value);
+                }
                 let (
-                    mut direct_tx_mark,
+                    class_decorator_tx_mark,
                     class_ordinary_override,
-                    mut class_fixture_roots,
+                    class_decorator_fixture_roots,
                     mut class_param_info,
                 ) = self.inspect_direct_decorators(&cls.decorator_list);
                 if class_ordinary_override {
@@ -1304,9 +1507,11 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                 let direct_tx_base = has_tx_base && !has_ordinary_tc_base;
 
                 let is_top_level_class = !self.in_class && !self.in_function;
+                let mut class_pytestmark_tx_mark = false;
+                let mut class_pytestmark_fixture_roots = Vec::new();
+                let mut class_autouse_fixture_roots = Vec::new();
                 let mut methods: Vec<(bool, Vec<String>)> = Vec::new();
                 let mut has_ordinary_method_override = false;
-                let mut has_conditional_members = false;
                 let prev_class = self.in_class;
                 let prev_class_proven_direct = std::mem::replace(
                     &mut self.current_class_proven_direct_args,
@@ -1333,8 +1538,8 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                                     if pm_ord {
                                         self.has_explicit_ordinary_django_db_mark = true;
                                     }
-                                    direct_tx_mark = direct_tx_mark || pm_tx;
-                                    class_fixture_roots.extend(pm_fx);
+                                    class_pytestmark_tx_mark = pm_tx;
+                                    class_pytestmark_fixture_roots = pm_fx;
                                     class_param_info.extend_from(&pm_param);
                                     self.current_class_proven_direct_args
                                         .extend(pm_param.proven_direct_args);
@@ -1359,8 +1564,8 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                                 if pm_ord {
                                     self.has_explicit_ordinary_django_db_mark = true;
                                 }
-                                direct_tx_mark = direct_tx_mark || pm_tx;
-                                class_fixture_roots.extend(pm_fx);
+                                class_pytestmark_tx_mark = pm_tx;
+                                class_pytestmark_fixture_roots = pm_fx;
                                 class_param_info.extend_from(&pm_param);
                                 self.current_class_proven_direct_args
                                     .extend(pm_param.proven_direct_args);
@@ -1369,7 +1574,7 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                         Stmt::FunctionDef(m) => {
                             if let Some(meta) = self.parse_fixture_decorators(&m.decorator_list) {
                                 if meta.proven_autouse {
-                                    class_fixture_roots
+                                    class_autouse_fixture_roots
                                         .extend(collect_fixture_param_names(&m.parameters));
                                 }
                             } else if m.name.as_str().starts_with("test")
@@ -1398,13 +1603,23 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                                 methods.push((m_tx, m_roots));
                             }
                         }
-                        Stmt::If(_) | Stmt::For(_) | Stmt::Try(_) | Stmt::With(_) => {
+                        Stmt::If(_)
+                        | Stmt::For(_)
+                        | Stmt::While(_)
+                        | Stmt::Try(_)
+                        | Stmt::With(_)
+                        | Stmt::Match(_)
+                        | Stmt::ClassDef(_) => {
                             has_conditional_members = true;
                         }
                         _ => {}
                     }
                     self.visit_stmt(body_stmt);
                 }
+                let direct_tx_mark = class_decorator_tx_mark || class_pytestmark_tx_mark;
+                let mut class_fixture_roots = class_decorator_fixture_roots;
+                class_fixture_roots.extend(class_pytestmark_fixture_roots);
+                class_fixture_roots.extend(class_autouse_fixture_roots);
                 self.record_direct_parametrize(&class_param_info);
                 self.in_class = prev_class;
                 self.current_class_proven_direct_args = prev_class_proven_direct;
@@ -1429,9 +1644,11 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
                 }
             }
             Stmt::FunctionDef(def) => {
-                if !self.in_class
-                    && !self.in_function
-                    && def.name.as_str() == "pytest_generate_tests"
+                if !self.in_function
+                    && matches!(
+                        def.name.as_str(),
+                        "pytest_generate_tests" | "pytest_pycollect_makeitem"
+                    )
                 {
                     self.has_unprovable_collection = true;
                 }
@@ -1542,13 +1759,7 @@ impl<'a> Visitor<'a> for TransactionalDjangoFinder<'_> {
             }
         }
         if let Expr::Call(call) = expr {
-            if !self.in_function
-                && !self.in_class
-                && matches!(
-                    call.func.as_ref(),
-                    Expr::Name(n) if matches!(n.id.as_str(), "exec" | "eval" | "setattr")
-                )
-            {
+            if !self.in_function && Self::is_dynamic_collection_call(call) {
                 self.has_unprovable_collection = true;
             }
             if Self::is_param_call_ref(call.func.as_ref()) {
@@ -2191,6 +2402,151 @@ mod tests {
             classify(concat!(
                 "@pytest.mark.parametrize('x', [1, 2])\n",
                 "def test_tx(x, transactional_db): pass\n",
+            )),
+            TransactionalDjangoClassification {
+                has_transactional_django_db: true,
+                all_tests_transactional: true,
+            }
+        );
+
+        // Nested test classes and dynamic/unprovable test-collection constructs must NEVER be
+        // proven purely transactional (`all_tests_transactional = false`), even when outer tests
+        // use `transactional_db`, `TransactionTestCase`, or module/class `django_db(transaction=True)`.
+        for src in [
+            // Nested test class inside a class whose outer method uses `transactional_db`.
+            concat!(
+                "import pytest\n",
+                "class TestOuter:\n",
+                "    def test_tx(self, transactional_db): pass\n",
+                "    class TestInner:\n",
+                "        @pytest.mark.django_db\n",
+                "        def test_ord(self): pass\n",
+            ),
+            // Nested test class inside a `TransactionTestCase` or transactional-marked class.
+            concat!(
+                "import pytest\n",
+                "@pytest.mark.django_db(transaction=True)\n",
+                "class TestOuter:\n",
+                "    def test_tx(self): pass\n",
+                "    class TestInner:\n",
+                "        def test_ord(self, db): pass\n",
+            ),
+            // Nested class inside a function alongside a transactional test.
+            concat!(
+                "import pytest\n",
+                "def make_suite():\n",
+                "    class Inner:\n",
+                "        pass\n",
+                "    return Inner\n",
+                "@pytest.mark.django_db(transaction=True)\n",
+                "def test_tx(): pass\n",
+            ),
+            // Top-level dynamic `test_*` / `Test*` alias assignments.
+            concat!(
+                "import pytest\n",
+                "@pytest.mark.django_db(transaction=True)\n",
+                "def test_tx(): pass\n",
+                "test_generated = make_ordinary_test()\n",
+            ),
+            concat!(
+                "import pytest\n",
+                "@pytest.mark.django_db(transaction=True)\n",
+                "def test_tx(): pass\n",
+                "TestAlias = OrdinaryTestSuite\n",
+            ),
+            // Class-level `test_*` attribute assignment.
+            concat!(
+                "class TestOuter:\n",
+                "    def test_tx(self, transactional_db): pass\n",
+                "    test_extra = ordinary_helper\n",
+            ),
+            // `__test__ = True` opt-in class or attribute.
+            concat!(
+                "import pytest\n",
+                "class CustomSuite(ExternalBase):\n",
+                "    __test__ = True\n",
+                "@pytest.mark.django_db(transaction=True)\n",
+                "def test_tx(): pass\n",
+            ),
+            concat!(
+                "import pytest\n",
+                "def helper(): pass\n",
+                "helper.__test__ = True\n",
+                "@pytest.mark.django_db(transaction=True)\n",
+                "def test_tx(): pass\n",
+            ),
+            // Custom collector hook and class-level `pytest_generate_tests`.
+            concat!(
+                "import pytest\n",
+                "def pytest_pycollect_makeitem(collector, name, obj): return None\n",
+                "@pytest.mark.django_db(transaction=True)\n",
+                "def test_tx(): pass\n",
+            ),
+            concat!(
+                "import pytest\n",
+                "class TestClassHook:\n",
+                "    def pytest_generate_tests(self, metafunc): pass\n",
+                "    def test_tx(self, transactional_db): pass\n",
+            ),
+            // Module/class-level `globals()`, `vars()`, `locals()`, 3-arg `type(...)`, metaclass,
+            // and `pytestmark` in-place mutation or overwrite.
+            concat!(
+                "import pytest\n",
+                "globals()['test_ord'] = make_ord()\n",
+                "@pytest.mark.django_db(transaction=True)\n",
+                "def test_tx(): pass\n",
+            ),
+            concat!(
+                "import pytest\n",
+                "vars(TestBox)['test_ord'] = make_ord()\n",
+                "@pytest.mark.django_db(transaction=True)\n",
+                "def test_tx(): pass\n",
+            ),
+            concat!(
+                "import pytest\n",
+                "DynamicCls = type('TestDyn', (object,), {'test_ord': make_ord()})\n",
+                "@pytest.mark.django_db(transaction=True)\n",
+                "def test_tx(): pass\n",
+            ),
+            concat!(
+                "import pytest\n",
+                "class TestMeta(metaclass=GenerateTestsMeta):\n",
+                "    def test_tx(self, transactional_db): pass\n",
+            ),
+            concat!(
+                "import pytest\n",
+                "pytestmark = [pytest.mark.django_db(transaction=True)]\n",
+                "pytestmark.append(pytest.mark.parametrize('auto_tx', [None]))\n",
+                "def test_tx(): pass\n",
+            ),
+            concat!(
+                "import pytest\n",
+                "class TestOverwriteMark:\n",
+                "    pytestmark = pytest.mark.django_db(transaction=True)\n",
+                "    pytestmark = pytest.mark.slow\n",
+                "    def test_ord(self): pass\n",
+            ),
+        ] {
+            assert_eq!(
+                classify(src),
+                TransactionalDjangoClassification {
+                    has_transactional_django_db: true,
+                    all_tests_transactional: false,
+                },
+                "expected conservative mixed classification (`all_tests_transactional = false`) for:\n{src}"
+            );
+        }
+
+        // Benign literal class constants (e.g. `test_url = '/api/'`) and local variables inside
+        // test bodies (e.g. `test_result = run()`) must NOT downgrade a pure transactional file.
+        assert_eq!(
+            classify(concat!(
+                "class TestPure:\n",
+                "    test_url = '/api/v1/'\n",
+                "    test_user = None\n",
+                "    def test_tx(self, transactional_db):\n",
+                "        test_result = compute()\n",
+                "        assert test_result is not None\n",
             )),
             TransactionalDjangoClassification {
                 has_transactional_django_db: true,
