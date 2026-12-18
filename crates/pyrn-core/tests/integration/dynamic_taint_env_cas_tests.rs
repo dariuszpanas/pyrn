@@ -1502,6 +1502,7 @@ exempt_dynamic_imports = ["tests/test_tax.py"]
             markers: Vec::new(),
             duration_ms: 1.0,
             outcome: "passed".to_owned(),
+            call_monitoring_skipped: false,
         }],
     });
 

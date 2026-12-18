@@ -740,9 +740,11 @@ fn needs_runtime_check(
     verified_boot_absence: &BTreeSet<String>,
     windows: bool,
 ) -> bool {
-    deps.env_vars_read
-        .iter()
-        .any(|key| !is_sandbox_managed_env_key_for_platform(key, windows))
+    deps.call_monitoring_skipped
+        || deps
+            .env_vars_read
+            .iter()
+            .any(|key| !is_sandbox_managed_env_key_for_platform(key, windows))
         || deps
             .read_assets
             .iter()
@@ -1776,6 +1778,9 @@ pub struct DependencyGraph {
     pub(crate) dynamic_file_refs: BTreeMap<String, BTreeSet<String>>,
     /// Test files observed launching children whose repository reads cannot be traced.
     subprocess_test_files: BTreeSet<String>,
+    /// Test files whose dynamic trace skipped or suspended `CALL` monitoring, so third-party
+    /// metadata probes (`os.stat`/`Path.exists`) may have been missed.
+    call_monitoring_skipped_files: BTreeSet<String>,
     /// Traced inputs with no corresponding entry in a source-only diff.
     unversioned_input_files: BTreeSet<String>,
     /// Effective Python source roots detected/configured for this graph.
@@ -4126,6 +4131,7 @@ impl DependencyGraph {
             .cloned()
             .collect();
         let mut initializer_preamble_traces = BTreeMap::new();
+        let mut call_monitoring_skipped_files = BTreeSet::new();
         let mut unversioned_input_files = BTreeSet::new();
         let is_windows_env = is_windows_platform_tag(&config.platform_tag);
         if let Some(dyn_idx) = dynamic
@@ -4157,6 +4163,9 @@ impl DependencyGraph {
                         && !verified_children.contains(test_file)
                     {
                         subprocess_test_files.insert(test_file.clone());
+                    }
+                    if agg.call_monitoring_skipped && tests_by_file.contains_key(test_file) {
+                        call_monitoring_skipped_files.insert(test_file.clone());
                     }
                     let (file, edges) = match forward_deps.remove_entry(test_file) {
                         Some((file, edges)) => (file, Some(edges)),
@@ -5434,6 +5443,7 @@ impl DependencyGraph {
             file_durations_ms,
             dynamic_file_refs,
             subprocess_test_files,
+            call_monitoring_skipped_files,
             unversioned_input_files,
             source_roots,
             type_checking_only_files,
@@ -8492,6 +8502,12 @@ impl DependencyGraph {
                     .or_default()
                     .insert("dynamic:subprocess.Popen".to_owned());
             }
+            for file in &self.call_monitoring_skipped_files {
+                impacted_map
+                    .entry(file.clone())
+                    .or_default()
+                    .insert("dynamic:call_monitoring_skipped".to_owned());
+            }
         }
         let dyn_mask_info = if use_symbol_tia {
             self.strict_dynamic_mask_analysis()
@@ -9418,6 +9434,7 @@ impl DependencyGraph {
             // concurrent guard, hook, unknown or shared edit keeps the file.
             if can_filter_fixtures
                 && !(include_runtime && self.unversioned_input_files.contains(&tf))
+                && !self.call_monitoring_skipped_files.contains(&tf)
                 && let Some(providers) = self.case_leaf_exclusions.get(&tf)
                 && semantic_changed
                     .iter()

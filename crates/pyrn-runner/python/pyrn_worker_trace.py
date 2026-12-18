@@ -2107,10 +2107,13 @@ class _WorkerTracer:
             or self._paused
             or self._skip_monitoring
             or self._full_suspend_depth > 0
-            or self._item_suspended
         ):
             return "off"
-        if self._skip_call_monitoring or self._call_suspend_depth > 0:
+        if (
+            self._skip_call_monitoring
+            or self._call_suspend_depth > 0
+            or self._item_suspended
+        ):
             return "repo_only"
         return "full"
 
@@ -2162,6 +2165,8 @@ class _WorkerTracer:
 
     def suspend_call_monitoring(self) -> None:
         self._call_suspend_depth += 1
+        if self.active is not None:
+            self._item_was_suspended = True
         self._sync_monitoring_mode()
 
     def resume_call_monitoring(self) -> None:
@@ -2328,7 +2333,12 @@ class _WorkerTracer:
             self._recent_code = code
             self._record_repo_hit(cap, rel, code, symlink)
             key = id(code)
-            if self._skip_call_monitoring or key in self._calls.armed or key in self._calls.deferred:
+            if (
+                self._skip_call_monitoring
+                or self._item_suspended
+                or key in self._calls.armed
+                or key in self._calls.deferred
+            ):
                 cap.seen_entries[key] = weakref.ref(code)
         elif self.collect_cap is not None:
             self._record_import_code_hit(rel, code, symlink)
@@ -2720,8 +2730,6 @@ class _WorkerTracer:
                 - cap.executed_py_files - cap.read_assets
             )
         self._merge_collection_capture(cap)
-        if was_suspended:
-            cap.taint_reasons.add("dynamic:seed_trace_omitted")
         self._sync_monitoring_mode()
         if own_taints is not None:
             if cap.taint_reasons:
@@ -2774,4 +2782,6 @@ class _WorkerTracer:
             rec["markers"] = cap.markers
         if taint_reasons:
             rec["taint_reasons"] = taint_reasons
+        if was_suspended or self._skip_call_monitoring or self._skip_monitoring:
+            rec["call_monitoring_skipped"] = True
         return rec

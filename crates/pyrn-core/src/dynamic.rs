@@ -246,6 +246,11 @@ pub struct DynamicTestTrace {
     /// Dynamic taint reasons observed at runtime (`dynamic:subprocess.Popen`, `dynamic:socket.connect`, etc.).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub taint_reasons: Vec<String>,
+    /// True when `sys.monitoring.events.CALL` observation was disabled or suspended for part or
+    /// all of this test. Third-party metadata probes (`os.stat`/`Path.exists`) may have been
+    /// missed, so TIA must not narrow or omit this test file based on this trace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub call_monitoring_skipped: bool,
 }
 
 impl DynamicTestTrace {
@@ -685,6 +690,8 @@ pub struct AggregatedDynamicDeps {
     has_unverified_getattr_ctx: bool,
     cwd_abspath_verified: Option<bool>,
     has_gap_taint: bool,
+    /// True when any merged trace for this key skipped or suspended `CALL` monitoring.
+    pub call_monitoring_skipped: bool,
 }
 
 impl AggregatedDynamicDeps {
@@ -1054,19 +1061,28 @@ impl DynamicTraceIndex {
             t.validate_metadata_inventory_dirs();
             t.file_path = normalize_rel_path(&t.file_path);
             let base = base_nodeid(&t.nodeid);
-            let has_gap_taint = t.taint_reasons.iter().any(|r| {
-                matches!(
-                    r.as_str(),
-                    "dynamic:sys_monitoring_unavailable"
-                        | "dynamic:audit_hook_unavailable"
-                        | "dynamic:unverified_audit_callback"
-                        | "dynamic:seed_trace_omitted"
-                        | "dynamic:daemon_untraced_imports"
-                )
-            });
+            let call_monitoring_skipped = t.call_monitoring_skipped
+                || t.taint_reasons
+                    .iter()
+                    .any(|r| r == "dynamic:seed_trace_omitted");
+            let has_gap_taint = call_monitoring_skipped
+                || t.taint_reasons.iter().any(|r| {
+                    matches!(
+                        r.as_str(),
+                        "dynamic:sys_monitoring_unavailable"
+                            | "dynamic:audit_hook_unavailable"
+                            | "dynamic:unverified_audit_callback"
+                            | "dynamic:seed_trace_omitted"
+                            | "dynamic:daemon_untraced_imports"
+                    )
+                });
 
             let file_agg = self.by_test_file.entry(t.file_path.clone()).or_default();
             let base_agg = self.by_base_nodeid.entry(base).or_default();
+            if call_monitoring_skipped {
+                file_agg.call_monitoring_skipped = true;
+                base_agg.call_monitoring_skipped = true;
+            }
             file_agg.record_verification(
                 backend_verified,
                 symbols_verified,

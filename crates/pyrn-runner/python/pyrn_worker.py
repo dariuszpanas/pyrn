@@ -2071,6 +2071,7 @@ def main() -> int:
                             "outcome": res["outcome"],
                             "duration_ms": res["setup_ms"] + res["call_ms"] + res["teardown_ms"],
                             "taint_reasons": sorted(boot.taint_reasons | {"dynamic:seed_trace_omitted"}),
+                            "call_monitoring_skipped": True,
                         }
                     if interrupted is not None:
                         trace_rec = None

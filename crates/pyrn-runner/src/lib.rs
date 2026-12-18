@@ -2369,6 +2369,7 @@ pub async fn execute_unified_run_with_empty_exit_code(
     };
     let mut item_permits = BTreeMap::new();
     let mut discarded_item_evidence = false;
+    let mut untraced_permanently_tainted_files: BTreeSet<String> = BTreeSet::new();
     // 4. Execute ONLY files with uncached or potentially non-static tests (skipping workers
     //    completely when 100% of selected files are provably cached!).
     let emit_ndjson_after = run_cfg.ndjson;
@@ -2512,9 +2513,10 @@ pub async fn execute_unified_run_with_empty_exit_code(
             } else {
                 BTreeSet::new()
             };
+        untraced_permanently_tainted_files = permanently_tainted_files;
         let all_remaining_permanently_tainted = !files_to_run.is_empty()
             && !key_by_base_nodeid.is_empty()
-            && permanently_tainted_files.len() == files_to_run.len()
+            && untraced_permanently_tainted_files.len() == files_to_run.len()
             && !has_empty_candidate;
         // An existing trace may carry stronger backend guarantees, and a
         // pure collection candidate can still seed a verified empty result.
@@ -2531,8 +2533,9 @@ pub async fn execute_unified_run_with_empty_exit_code(
             extend_trace_plan(&mut exec_cfg, &graph, use_daemon, cold_project.is_some());
             if all_remaining_permanently_tainted && cache_only_no_explicit_trace {
                 // Warm `--cache` runs with speculative hits still verify audit callbacks
-                // without arming sys.monitoring; `--tia --cache` runs still emit dynamic
-                // TIA traces via repo-only PY_START + audit + env without CALL overhead.
+                // without arming sys.monitoring; `--tia --cache` runs emit repo-only
+                // traces marked `call_monitoring_skipped` so TIA selection stays
+                // fail-closed without per-call `CALL` overhead.
                 let directive = if opts.tia {
                     "\0skip-call-monitoring:v1"
                 } else {
@@ -2614,9 +2617,9 @@ pub async fn execute_unified_run_with_empty_exit_code(
                     && !opts.tia
                     && !skip_seed_trace
                     && !all_remaining_permanently_tainted
-                    && !permanently_tainted_files.is_empty()
+                    && !untraced_permanently_tainted_files.is_empty()
                     && item_permits.values().all(|permit| permit == "capture"))
-                .then_some(&permanently_tainted_files),
+                .then_some(&untraced_permanently_tainted_files),
                 skip_cov_reports: false,
             };
             supervisor::execute_cold_run_with_exclusions_and_auth_config(
@@ -2969,13 +2972,25 @@ pub async fn execute_unified_run_with_empty_exit_code(
     } else {
         true
     };
-    let executed_full_files = collect_executed_full_files(
+    let mut executed_full_files = collect_executed_full_files(
         &report,
         &resolved_targets,
         &effective_opt_cfg,
         Some(&exclude_by_file),
         Some(&cached_base_nodeids),
     );
+    // Permanently tainted files executed without tracing must retain any previously
+    // persisted dynamic traces rather than being pruned as if freshly observed.
+    if !untraced_permanently_tainted_files.is_empty() {
+        let traced_files: BTreeSet<String> = report
+            .traces
+            .iter()
+            .map(|tr| normalize_rel_path(&tr.file_path))
+            .collect();
+        executed_full_files.retain(|file| {
+            !untraced_permanently_tainted_files.contains(file) || traced_files.contains(file)
+        });
+    }
     if let (Some(cas), Some(cas_env_fp), Some((_, client_rt_fp))) = (
         cas_opt.as_mut(),
         cas_env_fp_opt.as_deref(),
@@ -2997,7 +3012,9 @@ pub async fn execute_unified_run_with_empty_exit_code(
             traced_bases.insert(base.clone());
             // A complete child receipt still carries its process audit event.
             // The rebuilt graph must verify it before a seed can be eligible.
-            if !tr.taint_reasons.is_empty() && !tr.has_only_child_launch_taints() {
+            if (!tr.taint_reasons.is_empty() && !tr.has_only_child_launch_taints())
+                || tr.call_monitoring_skipped
+            {
                 dynamic_taint_by_base.insert(base);
             }
         }
@@ -3065,11 +3082,26 @@ pub async fn execute_unified_run_with_empty_exit_code(
             if shared_trace_path != persisted_trace_path {
                 let existing_shared = read_trace_text(&shared_trace_path)
                     .and_then(|raw| serde_json::from_str::<DynamicTraceFile>(&raw).ok());
+                let incoming_all_call_skipped = !report.traces.is_empty()
+                    && report.traces.iter().all(|tr| tr.call_monitoring_skipped);
                 let incoming_backend = merged_traces_backend(None, &report.traces, Some(&report));
-                let shared_backend =
-                    shared_traces_backend(existing_shared.as_ref(), incoming_backend);
                 let shared_merged =
-                    merge_traces_union_non_destructive(existing_shared, &report.traces);
+                    merge_traces_union_non_destructive(existing_shared.clone(), &report.traces);
+                let shared_backend = if incoming_all_call_skipped
+                    && !report.unverified_audit_callback
+                    && !report.traces.iter().any(|tr| {
+                        tr.taint_reasons
+                            .iter()
+                            .any(|reason| reason == "dynamic:audit_hook_unavailable")
+                    })
+                    && shared_merged.iter().any(|tr| !tr.call_monitoring_skipped)
+                {
+                    existing_shared.as_ref().map_or("", |prev| {
+                        common_trace_backend(&prev.monitoring_backend, &prev.monitoring_backend)
+                    })
+                } else {
+                    shared_traces_backend(existing_shared.as_ref(), incoming_backend)
+                };
                 let _ = write_trace_file(
                     &shared_trace_path,
                     &shared_merged,
@@ -5207,6 +5239,7 @@ fn trace_graph_inputs_changed(
             || prev.metadata_root_absent != tr.metadata_root_absent
             || prev.env_vars_read != tr.env_vars_read
             || prev.taint_reasons != tr.taint_reasons
+            || prev.call_monitoring_skipped != tr.call_monitoring_skipped
         {
             return true;
         }
@@ -6436,6 +6469,7 @@ fn merge_traces_union_non_destructive(
             prev.fixtures = sorted_vec_union(&prev.fixtures, &tr.fixtures);
             prev.markers = sorted_vec_union(&prev.markers, &tr.markers);
             prev.taint_reasons = sorted_vec_union(&prev.taint_reasons, &tr.taint_reasons);
+            prev.call_monitoring_skipped |= tr.call_monitoring_skipped;
         }
         // A union of observations from independent checkouts cannot establish
         // that all directory consumers qualify for the same narrowed receipt.
@@ -6493,21 +6527,37 @@ fn merged_traces_backend(
     let incoming_has_symbols = report.is_some_and(|r| r.trace_symbols_verified);
     let incoming_has_reflect_lines =
         incoming_has_symbols && report.is_some_and(|r| r.trace_reflect_lines_verified);
+    let incoming_audit_available = !incoming.iter().any(|trace| {
+        trace
+            .taint_reasons
+            .iter()
+            .any(|reason| reason == "dynamic:audit_hook_unavailable")
+    });
+    if !incoming_audit_available {
+        return "";
+    }
+    let incoming_full = incoming.iter().any(|tr| !tr.call_monitoring_skipped);
+    let any_full_in_merged = merged.iter().any(|tr| !tr.call_monitoring_skipped);
+    if !merged.is_empty() && !any_full_in_merged {
+        return "";
+    }
     let check_tier = |incoming_ok: bool,
                       all_prev_ok: fn(&DynamicTraceIndex) -> bool,
                       prev_base_ok: fn(&DynamicTraceIndex, &str) -> bool|
      -> bool {
-        if !incoming_ok && !incoming.is_empty() {
+        if !incoming_ok && incoming_full {
             return false;
         }
         if merged.is_empty() {
             return incoming_ok;
         }
         match existing {
-            None => incoming_ok,
-            Some(prev) if incoming_ok && all_prev_ok(prev) => true,
+            None => incoming_ok && (incoming.is_empty() || incoming_full),
+            Some(prev) if (incoming_ok || !incoming_full) && all_prev_ok(prev) => true,
             Some(prev) => merged.iter().all(|tr| {
-                if incoming_nodeids.contains(tr.nodeid.as_str()) {
+                if tr.call_monitoring_skipped {
+                    true
+                } else if incoming_nodeids.contains(tr.nodeid.as_str()) {
                     incoming_ok
                 } else {
                     prev_base_ok(prev, &base_nodeid(&tr.nodeid))
@@ -6515,12 +6565,6 @@ fn merged_traces_backend(
             }),
         }
     };
-    let incoming_audit_available = !incoming.iter().any(|trace| {
-        trace
-            .taint_reasons
-            .iter()
-            .any(|reason| reason == "dynamic:audit_hook_unavailable")
-    });
     let all_verified = check_tier(
         incoming_audit_available,
         DynamicTraceIndex::is_all_backend_verified,
@@ -8303,6 +8347,7 @@ mod cas_config_tests {
                 "shared-registry".to_owned(),
                 "previous-registry".to_owned(),
             ]),
+            call_monitoring_skipped: false,
         };
         let sibling_only = DynamicTestTrace {
             nodeid: "tests/test_other_branch.py::test_keep".to_owned(),
@@ -8362,6 +8407,7 @@ mod cas_config_tests {
                 "shared-registry".to_owned(),
                 "incoming-registry".to_owned(),
             ]),
+            call_monitoring_skipped: false,
         };
 
         let merged = merge_traces_union_non_destructive(Some(base), &[inc_trace]);

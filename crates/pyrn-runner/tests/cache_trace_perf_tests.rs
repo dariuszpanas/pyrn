@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use pyrn_core::{ConfidenceTier, DynamicTraceIndex, InMemoryTree, PlanOptions, plan_python_tests};
 use pyrn_runner::{RunConfig, TestOutcome, UnifiedRunOptions, execute_unified_run};
 
 fn write_rel(root: &Path, relative: &str, content: &str) {
@@ -820,8 +821,9 @@ def test_configured_tainted_marker():
             .executed_py_files
             .iter()
             .any(|p| p == "helper.py")
-            && tr.read_assets.iter().any(|p| p == "asset.txt")),
-        "repo PY_START and audit reads must still populate TIA traces: {:?}",
+            && tr.read_assets.iter().any(|p| p == "asset.txt")
+            && tr.call_monitoring_skipped),
+        "repo PY_START and audit reads must still populate fail-closed TIA traces: {:?}",
         tia_run.report.traces
     );
 
@@ -954,17 +956,17 @@ def test_01_cacheable_head():
     assert 1 + 1 == 2
 
 def test_02_dynamic_tainted_tail():
-    # Last potentially-cacheable item: tainted dynamically on line 1; monitoring
-    # suspends immediately for the remainder of the test.
+    # Last potentially-cacheable item: tainted dynamically on line 1; CALL monitoring
+    # suspends immediately while lightweight repo-only PY_START stays active.
     assert _callbacks_active() == (True, True)
     _trigger_subprocess()
-    assert _callbacks_active() == (False, False)
+    assert _callbacks_active() == (True, False)
 
 @pytest.mark.no_cache
 def test_03_static_tainted_tail():
     # Statically tainted tail item after last potentially-cacheable item:
-    # monitoring is already suspended before the test body runs.
-    assert _callbacks_active() == (False, False)
+    # CALL monitoring is already suspended before the test body runs.
+    assert _callbacks_active() == (True, False)
     assert True
 "#,
     );
@@ -986,6 +988,35 @@ def test_03_static_tainted_tail():
         "permanently tainted unit must skip tracing in cold mixed run: {:?}",
         cold.report.traces
     );
+    let head_tr = cold
+        .report
+        .traces
+        .iter()
+        .find(|t| t.nodeid == "test_single_mixed.py::test_01_cacheable_head")
+        .expect("head trace");
+    assert!(!head_tr.call_monitoring_skipped, "{head_tr:?}");
+    let dyn_tail_tr = cold
+        .report
+        .traces
+        .iter()
+        .find(|t| t.nodeid == "test_single_mixed.py::test_02_dynamic_tainted_tail")
+        .expect("dynamic tail trace");
+    assert!(dyn_tail_tr.call_monitoring_skipped, "{dyn_tail_tr:?}");
+    assert!(
+        !dyn_tail_tr
+            .taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:seed_trace_omitted"),
+        "mid-item CALL suspension must not pollute taint_reasons: {dyn_tail_tr:?}"
+    );
+    let static_tail_tr = cold
+        .report
+        .traces
+        .iter()
+        .find(|t| t.nodeid == "test_single_mixed.py::test_03_static_tainted_tail")
+        .expect("static tail trace");
+    assert!(static_tail_tr.call_monitoring_skipped, "{static_tail_tr:?}");
+    assert_eq!(static_tail_tr.taint_reasons, vec!["marker:no_cache"]);
 
     // Warm Run 2: BOTH cacheable tests get 100% CAS hits; remaining tainted tests run with zero CALL overhead.
     let warm = execute_unified_run(&opts).await.expect("mixed warm run");
@@ -1180,4 +1211,407 @@ def test_after_audit_veto():
         explicit.report.results
     );
     assert_eq!(explicit.report.traces.len(), 2);
+}
+
+#[tokio::test]
+async fn mid_item_call_suspension_preserves_exact_reflect_taint_runpy_files_and_listed_dirs() {
+    let Some(python) = test_python_312() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    write_rel(
+        &repo,
+        "pytest.ini",
+        "[pytest]\npythonpath = .\ntestpaths = tests\n",
+    );
+    write_rel(&repo, "data_dir/settings.json", "{}");
+    write_rel(&repo, "demos/__init__.py", "");
+    write_rel(&repo, "demos/one.py", "print('one')\n");
+    write_rel(
+        &repo,
+        "demos/two.py",
+        "import os\nassert sorted(os.listdir('demos/scanned')) == ['marker.txt']\n",
+    );
+    write_rel(&repo, "demos/scanned/marker.txt", "ok\n");
+    write_rel(
+        &repo,
+        "tests/test_reflect_tail.py",
+        r#"import os
+import typing
+
+def resolve(value, globalns):
+    return typing._eval_type(value, globalns, {})
+
+def test_clean():
+    assert sorted(os.listdir("data_dir")) == ["settings.json"]
+
+def test_reflect():
+    assert resolve(typing.ForwardRef("T"), {"T": int}) is int
+    assert sorted(os.listdir("data_dir")) == ["settings.json"]
+"#,
+    );
+    write_rel(
+        &repo,
+        "tests/test_runpy_tail.py",
+        r#"import runpy
+import pytest
+
+@pytest.mark.parametrize("name", ["one", "two"])
+def test_run_module(name):
+    runpy.run_module(f"demos.{name}", run_name="__main__")
+"#,
+    );
+
+    let mut opts = base_options(tmp.path(), &repo, &python);
+    opts.cache = true;
+    opts.run.trace_granularity = "symbol".to_owned();
+
+    let cold = execute_unified_run(&opts).await.expect("cold run");
+    assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
+    assert_eq!(cold.report.passed, 4, "{:?}", cold.report.results);
+    assert_eq!(cold.report.traces.len(), 4, "{:?}", cold.report.traces);
+
+    let clean = cold
+        .report
+        .traces
+        .iter()
+        .find(|t| t.nodeid == "tests/test_reflect_tail.py::test_clean")
+        .expect("test_clean trace");
+    assert!(clean.taint_reasons.is_empty(), "{clean:?}");
+    assert!(!clean.call_monitoring_skipped, "{clean:?}");
+    assert!(clean.listed_dirs.iter().any(|d| d == "data_dir"));
+
+    let reflect = cold
+        .report
+        .traces
+        .iter()
+        .find(|t| t.nodeid == "tests/test_reflect_tail.py::test_reflect")
+        .expect("test_reflect trace");
+    assert_eq!(
+        reflect.taint_reasons,
+        vec!["dynamic:reflect_symbol:tests/test_reflect_tail.py::resolve"],
+        "reflective tail item must keep exact taint_reasons without dynamic:seed_trace_omitted"
+    );
+    assert!(reflect.call_monitoring_skipped, "{reflect:?}");
+    assert!(
+        reflect.listed_dirs.iter().any(|d| d == "data_dir"),
+        "audit directory listing after mid-item CALL suspension must remain captured: {reflect:?}"
+    );
+
+    for name in ["one", "two"] {
+        let nodeid = format!("tests/test_runpy_tail.py::test_run_module[{name}]");
+        let tr = cold
+            .report
+            .traces
+            .iter()
+            .find(|t| t.nodeid == nodeid)
+            .unwrap_or_else(|| panic!("missing trace for {nodeid}"));
+        assert!(
+            tr.taint_reasons
+                .iter()
+                .any(|r| r == "dynamic:reflect_symbol:tests/test_runpy_tail.py::test_run_module"),
+            "{tr:?}"
+        );
+        assert!(
+            !tr.taint_reasons
+                .iter()
+                .any(|r| r == "dynamic:seed_trace_omitted"),
+            "{tr:?}"
+        );
+        assert!(
+            tr.executed_py_files
+                .iter()
+                .any(|p| p == &format!("demos/{name}.py")),
+            "repo PY_START must capture runpy target after mid-item CALL suspension: {tr:?}"
+        );
+        if name == "two" {
+            assert!(tr.call_monitoring_skipped, "{tr:?}");
+            assert!(
+                tr.listed_dirs.iter().any(|d| d == "demos/scanned"),
+                "audit listing inside runpy target must remain captured: {tr:?}"
+            );
+        }
+    }
+
+    // Run 2 establishes live directory inventory for `data_dir` and seeds `test_clean`;
+    // Run 3 hits CAS on `test_clean` while keeping reflective tests re-executed.
+    let seeded = execute_unified_run(&opts).await.expect("seeded run");
+    assert_eq!(seeded.report.exit_code, 0, "{:?}", seeded.report.results);
+    let warm = execute_unified_run(&opts).await.expect("warm run");
+    assert_eq!(warm.report.exit_code, 0, "{:?}", warm.report.results);
+    let warm_outcomes: BTreeMap<_, _> = warm
+        .report
+        .results
+        .iter()
+        .map(|r| (r.nodeid.as_str(), r.outcome))
+        .collect();
+    assert_eq!(
+        warm_outcomes["tests/test_reflect_tail.py::test_clean"],
+        TestOutcome::Cached,
+        "{warm_outcomes:?}"
+    );
+    assert_eq!(
+        warm_outcomes["tests/test_reflect_tail.py::test_reflect"],
+        TestOutcome::Passed,
+        "{warm_outcomes:?}"
+    );
+}
+
+#[tokio::test]
+async fn skipped_call_monitoring_traces_fail_closed_under_tia_mapped_only() {
+    let Some(python) = test_python_312() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let third_party = tmp.path().join("ext_site");
+
+    // Installed third-party helper outside the repo that probes a mapped repo file via
+    // `os.path.exists()` / `os.stat()` (neither emits a PEP 578 audit event).
+    write_rel(
+        &third_party,
+        "ext_probe_pkg.py",
+        r#"import os
+
+def probe_size(rel_path):
+    if not os.path.exists(rel_path):
+        return -1
+    return os.stat(rel_path).st_size
+"#,
+    );
+    write_rel(
+        &repo,
+        "pyrn.toml",
+        "unknown_path_policy = \"mapped_only\"\n",
+    );
+    write_rel(
+        &repo,
+        "pytest.ini",
+        "[pytest]\nmarkers =\n    no_cache: disable cache\n",
+    );
+    write_rel(&repo, "mapped_asset.txt", "v1\n");
+    write_rel(
+        &repo,
+        "test_other.py",
+        "def test_reads_mapped():\n    assert open('mapped_asset.txt').read().strip() == 'v1'\n",
+    );
+    write_rel(
+        &repo,
+        "test_clean.py",
+        "def test_pure():\n    assert 2 + 2 == 4\n",
+    );
+    let cache_dir = tmp.path().join("cache");
+    let make_opts = || {
+        let mut opts = base_options(tmp.path(), &repo, &python);
+        opts.run.cache_dir = Some(cache_dir.clone());
+        opts.run.tier = ConfidenceTier::StrictImpacted;
+        opts.run.env_overrides.insert(
+            "PYTHONPATH".into(),
+            third_party.to_string_lossy().into_owned(),
+        );
+        opts.cache = true;
+        opts
+    };
+
+    // 1. Seed `test_clean.py` + `test_other.py` in a full `--cache` run so `dynamic_traces.json`
+    //    carries a verified ambient stamp and verified backend header for the clean tests.
+    let seed_run = execute_unified_run(&make_opts()).await.expect("seed run");
+    assert_eq!(
+        seed_run.report.exit_code, 0,
+        "{:?}",
+        seed_run.report.results
+    );
+    assert_eq!(seed_run.cache_seeded, 2, "{:?}", seed_run.report.traces);
+
+    // 2. Add `test_tainted.py` and run `--tia --cache --changed-files test_tainted.py`:
+    //    only `test_tainted.py` is selected, runs with zero CALL callbacks (`not _has_call_cb()`),
+    //    and persists `call_monitoring_skipped = true`.
+    write_rel(
+        &repo,
+        "test_tainted.py",
+        r#"import sys
+import pytest
+import ext_probe_pkg
+
+def _has_call_cb():
+    for i in range(6):
+        if sys.monitoring.get_tool(i) == "pyrn-worker-tia":
+            prev = sys.monitoring.register_callback(i, sys.monitoring.events.CALL, None)
+            if prev is not None:
+                sys.monitoring.register_callback(i, sys.monitoring.events.CALL, prev)
+            return prev is not None
+    return False
+
+@pytest.mark.no_cache
+def test_tainted_third_party_stat():
+    assert ext_probe_pkg.probe_size("mapped_asset.txt") == 3
+    assert not _has_call_cb()
+"#,
+    );
+    let mut tia_tainted = make_opts();
+    tia_tainted.tia = true;
+    tia_tainted.changed_files = vec!["test_tainted.py".into()];
+    let tainted_run = execute_unified_run(&tia_tainted)
+        .await
+        .expect("tia tainted run");
+    assert_eq!(
+        tainted_run.report.exit_code, 0,
+        "{:?}",
+        tainted_run.report.results
+    );
+    assert_eq!(
+        tainted_run.report.results.len(),
+        1,
+        "{:?}",
+        tainted_run.report.results
+    );
+    let tainted_trace = tainted_run
+        .report
+        .traces
+        .iter()
+        .find(|t| t.nodeid == "test_tainted.py::test_tainted_third_party_stat")
+        .expect("tainted trace");
+    assert!(tainted_trace.call_monitoring_skipped, "{tainted_trace:?}");
+
+    // 3. Add `test_mixed_tail.py` and run full `--cache`: sibling clean tests must retain warm
+    //    CAS hits after persisting `test_tainted.py`'s `call_monitoring_skipped` trace,
+    //    `test_mixed_tail.py` seeds its clean head while recording `call_monitoring_skipped = true`
+    //    via mid-item suspension on its tail item, AND `test_tainted.py` (executed untraced) must
+    //    retain its fail-closed `call_monitoring_skipped` trace in `dynamic_traces.json`.
+    write_rel(
+        &repo,
+        "test_mixed_tail.py",
+        r#"import subprocess
+import sys
+import ext_probe_pkg
+
+def test_01_clean():
+    assert 3 * 3 == 9
+
+def test_02_tail_third_party_stat():
+    # Dynamic taint suspends CALL monitoring mid-item BEFORE the third-party stat probe.
+    subprocess.run([sys.executable, "-c", "pass"], check=True)
+    assert ext_probe_pkg.probe_size("mapped_asset.txt") == 3
+"#,
+    );
+    let warm_and_mixed = execute_unified_run(&make_opts())
+        .await
+        .expect("warm clean + mixed tail run");
+    assert_eq!(
+        warm_and_mixed.report.exit_code, 0,
+        "{:?}",
+        warm_and_mixed.report.results
+    );
+    assert_eq!(
+        warm_and_mixed.report.tests_cached, 2,
+        "persisting a call_monitoring_skipped trace must not invalidate sibling clean CAS hits: {:?}",
+        warm_and_mixed.report.results
+    );
+    assert_eq!(
+        warm_and_mixed.cache_seeded, 1,
+        "{:?}",
+        warm_and_mixed.report.traces
+    );
+    let tail_trace = warm_and_mixed
+        .report
+        .traces
+        .iter()
+        .find(|t| t.nodeid == "test_mixed_tail.py::test_02_tail_third_party_stat")
+        .expect("mixed tail trace");
+    assert!(tail_trace.call_monitoring_skipped, "{tail_trace:?}");
+
+    // Snapshot base tree BEFORE editing `mapped_asset.txt`, then mutate `mapped_asset.txt`
+    // (which is mapped to `test_other.py` under `unknown_path_policy = "mapped_only"`).
+    let base_tree = InMemoryTree::load_from_fs(&repo).expect("load base tree");
+    write_rel(&repo, "mapped_asset.txt", "v2-longer\n");
+    let cand_tree = InMemoryTree::load_from_fs(&repo).expect("load candidate tree");
+
+    // 3a. Verify snapshot-based `plan_python_tests` (`compute_impact_with_base`,
+    //     `include_runtime = false`) STILL selects BOTH `test_tainted.py` and `test_mixed_tail.py`
+    //     even though `mapped_asset.txt` is mapped to `test_other.py` under `mapped_only`.
+    let mut trace_files = Vec::new();
+    let mut stack = vec![cache_dir.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(dir).expect("read cache dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().and_then(|n| n.to_str()) == Some("dynamic_traces.json") {
+                trace_files.push(path);
+            }
+        }
+    }
+    assert!(
+        !trace_files.is_empty(),
+        "expected persisted dynamic_traces.json under {}",
+        cache_dir.display()
+    );
+    let mut persisted_idx = DynamicTraceIndex::default();
+    for tf in &trace_files {
+        let raw = fs::read_to_string(tf).expect("read persisted trace");
+        let file: pyrn_core::DynamicTraceFile =
+            serde_json::from_str(&raw).expect("parse persisted trace");
+        persisted_idx.merge(file);
+    }
+    let plan = plan_python_tests(
+        Some(&base_tree),
+        &cand_tree,
+        Some(&persisted_idx),
+        &PlanOptions {
+            tier: ConfidenceTier::StrictImpacted,
+            ..PlanOptions::default()
+        },
+    );
+    assert!(
+        plan.selected_files.iter().any(|f| f == "test_tainted.py"),
+        "plan_python_tests must fail closed for call_monitoring_skipped trace under mapped_only: {:?}",
+        plan.selected_files
+    );
+    assert!(
+        plan.selected_files
+            .iter()
+            .any(|f| f == "test_mixed_tail.py"),
+        "plan_python_tests must fail closed for mid-item CALL-suspended trace under mapped_only: {:?}",
+        plan.selected_files
+    );
+
+    // 3b. Verify live `pyrn --tia --cache --changed-files mapped_asset.txt` executes BOTH
+    //     tests and catches the regression (zero false-green gate!).
+    let mut tia_change = make_opts();
+    tia_change.tia = true;
+    tia_change.changed_files = vec!["mapped_asset.txt".into()];
+    let attack_run = execute_unified_run(&tia_change)
+        .await
+        .expect("tia mapped_only attack run");
+    assert_ne!(
+        attack_run.report.exit_code, 0,
+        "TIA under mapped_only must catch changed mapped_asset.txt in call-skipped tests: {:?}",
+        attack_run.report.results
+    );
+    let outcomes: BTreeMap<_, _> = attack_run
+        .report
+        .results
+        .iter()
+        .map(|r| (r.nodeid.as_str(), r.outcome))
+        .collect();
+    assert_eq!(
+        outcomes.get("test_other.py::test_reads_mapped").copied(),
+        Some(TestOutcome::Failed),
+        "{outcomes:?}"
+    );
+    assert_eq!(
+        outcomes
+            .get("test_tainted.py::test_tainted_third_party_stat")
+            .copied(),
+        Some(TestOutcome::Failed),
+        "permanently tainted test with call_monitoring_skipped must not be omitted under mapped_only: {outcomes:?}"
+    );
+    assert_eq!(
+        outcomes
+            .get("test_mixed_tail.py::test_02_tail_third_party_stat")
+            .copied(),
+        Some(TestOutcome::Failed),
+        "mid-item CALL-suspended test must not be omitted under mapped_only: {outcomes:?}"
+    );
 }
