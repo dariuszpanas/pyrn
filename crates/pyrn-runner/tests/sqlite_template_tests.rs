@@ -407,8 +407,11 @@ def test_flush(django_db_setup, django_user_model):
         ..RunConfig::default()
     };
     // A fresh worker must clone only migrations, never the previous worker's seed.
+    // After a transactional `django_db(transaction=True)` unit runs, the planned worker
+    // recycle before the next `SqliteDjango` unit clones the SQLite template freshly
+    // (`db_template_hits == 2` across two transactional files on one worker).
     for (source, expected_hits, expected_xfails) in
-        [(rollback, 0, 2), (rollback, 1, 2), (flush, 1, 0)]
+        [(rollback, 0, 2), (rollback, 1, 2), (flush, 2, 0)]
     {
         for idx in 0..2 {
             fs::write(tests.join(format!("test_users_{idx}.py")), source).unwrap();
