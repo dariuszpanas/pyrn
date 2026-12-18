@@ -1,0 +1,481 @@
+//! End-to-end integration tests for issue #610: ordering transactional Django DB
+//! units (`@pytest.mark.django_db(transaction=True)`, `transactional_db`, etc.)
+//! after ordinary `django_db` units and recycling workers if an ordinary Django DB
+//! unit ever follows a transactional unit (`--ff`, retries, warm daemon reuse).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use pyrn_runner::{
+    DaemonResponse, DaemonServeConfig, ExecVerdict, RunConfig, SlotRole, TimingHistory,
+    daemon_status, daemon_stop, execute_cold_run, execute_via_daemon, serve_daemon,
+};
+
+fn find_pytest_python() -> Option<String> {
+    if let Ok(py) = std::env::var("PYRN_TEST_PYTHON")
+        && !py.trim().is_empty()
+    {
+        let ok = Command::new(&py)
+            .args(["-c", "import pytest"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if ok {
+            return Some(py);
+        }
+    }
+    for cand in ["python", "python3"] {
+        let ok = Command::new(cand)
+            .args(["-c", "import pytest"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if ok {
+            return Some(cand.to_owned());
+        }
+    }
+    None
+}
+
+fn find_django_python() -> Option<String> {
+    let py = std::env::var("PYRN_TEST_PYTHON")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.to_owned());
+    let ok = Command::new(&py)
+        .args(["-c", "import django, pytest, pytest_django"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if ok {
+        Some(py)
+    } else {
+        assert!(
+            std::env::var_os("PYRN_REQUIRE_DJANGO_TESTS").is_none(),
+            "required Django + pytest-django test environment is unavailable in {py}"
+        );
+        None
+    }
+}
+
+fn write_rel(root: &Path, rel: &str, content: &str) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(path, content).expect("write test fixture");
+}
+
+fn find_file_recursive(dir: &Path, filename: &str) -> Option<PathBuf> {
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_file_recursive(&path, filename) {
+                return Some(found);
+            }
+        } else if path.file_name().and_then(|n| n.to_str()) == Some(filename) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn write_simulated_django_repo(root: &Path, log_path: Option<&Path>) {
+    write_rel(
+        root,
+        "pytest.ini",
+        "[pytest]\ntestpaths = tests\nmarkers =\n    django_db: simulate pytest-django database access\n",
+    );
+    let log_literal = log_path
+        .map(|p| format!("{:?}", p.to_string_lossy()))
+        .unwrap_or_else(|| "None".to_owned());
+    write_rel(
+        root,
+        "tests/conftest.py",
+        &format!(
+            concat!(
+                "import os\n",
+                "from pathlib import Path\n",
+                "import pytest\n\n",
+                "# Simulated per-worker session-seeded DB state.\n",
+                "_SESSION_DB = {{\"admission_open\": True}}\n",
+                "_LOG_PATH = {log_literal}\n\n",
+                "def _record(kind, nodeid):\n",
+                "    if _LOG_PATH is None:\n",
+                "        return\n",
+                "    with Path(_LOG_PATH).open('a', encoding='utf-8') as fh:\n",
+                "        fh.write(f'{{os.getpid()}}|{{kind}}|{{nodeid}}\\n')\n\n",
+                "@pytest.fixture\n",
+                "def transactional_db():\n",
+                "    return _SESSION_DB\n\n",
+                "@pytest.fixture(autouse=True)\n",
+                "def _simulate_pytest_django_db(request):\n",
+                "    marker = request.node.get_closest_marker('django_db')\n",
+                "    is_tx = 'transactional_db' in request.fixturenames\n",
+                "    if marker is not None:\n",
+                "        if marker.args and bool(marker.args[0]):\n",
+                "            is_tx = True\n",
+                "        if (\n",
+                "            marker.kwargs.get('transaction')\n",
+                "            or marker.kwargs.get('reset_sequences')\n",
+                "            or marker.kwargs.get('serialized_rollback')\n",
+                "        ):\n",
+                "            is_tx = True\n",
+                "    if is_tx:\n",
+                "        _record('tx', request.node.nodeid)\n",
+                "    elif marker is not None:\n",
+                "        _record('ord', request.node.nodeid)\n",
+                "        assert _SESSION_DB['admission_open'], (\n",
+                "            f'legacy worker admission is closed on pid {{os.getpid()}}'\n",
+                "        )\n",
+                "    yield\n",
+                "    if is_tx:\n",
+                "        # Transactional DB tests flush session-seeded rows on teardown.\n",
+                "        _SESSION_DB['admission_open'] = False\n",
+            ),
+            log_literal = log_literal,
+        ),
+    );
+}
+
+#[tokio::test]
+async fn heavy_transactional_django_files_run_after_ordinary_django_files_across_workers() {
+    let Some(python) = find_pytest_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    write_simulated_django_repo(&repo, None);
+
+    // Heavy transactional file with 20 tests (high cold duration estimate).
+    let mut tx_body = String::from("import pytest\n\n");
+    for i in 0..20 {
+        tx_body.push_str(&format!(
+            "@pytest.mark.django_db(transaction=True)\ndef test_rollout_seed_{i:02}():\n    assert True\n\n"
+        ));
+    }
+    write_rel(&repo, "tests/test_rollout_seed_fixture.py", &tx_body);
+
+    // Second heavy transactional file using the `transactional_db` fixture.
+    let mut tx_fx_body = String::new();
+    for i in 0..16 {
+        tx_fx_body.push_str(&format!(
+            "def test_tx_fixture_{i:02}(transactional_db):\n    assert transactional_db is not None\n\n"
+        ));
+    }
+    write_rel(&repo, "tests/test_tx_fixture_heavy.py", &tx_fx_body);
+
+    // 10 fast ordinary `@pytest.mark.django_db` files (enough to exercise small-unit batching too).
+    for i in 0..10 {
+        write_rel(
+            &repo,
+            &format!("tests/test_ordinary_{i:02}.py"),
+            &format!(
+                "import pytest\n\n@pytest.mark.django_db\ndef test_ordinary_{i:02}():\n    assert True\n"
+            ),
+        );
+    }
+
+    let make_cfg = |workers: usize| RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(workers),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 30,
+        env_overrides: BTreeMap::from([("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())]),
+        ..RunConfig::default()
+    };
+
+    // Cold single-worker run: the single worker executes every ordinary and transactional file.
+    let rep_1w = execute_cold_run(&make_cfg(1)).await.expect("cold 1w run");
+    assert_eq!(rep_1w.exit_code, 0, "1w failures: {:?}", rep_1w.results);
+    assert_eq!(rep_1w.verdict, ExecVerdict::Pass);
+    assert_eq!(rep_1w.passed, 46);
+
+    // Inflate warm timing history so transactional files look 6,000x heavier than ordinary files.
+    let timings_path =
+        find_file_recursive(&cache, "timings.json").expect("timings.json persisted after run 1");
+    let mut history = TimingHistory::load(&timings_path);
+    history
+        .file_ms
+        .insert("tests/test_rollout_seed_fixture.py".into(), 30_000.0);
+    history
+        .file_ms
+        .insert("tests/test_tx_fixture_heavy.py".into(), 25_000.0);
+    for i in 0..10 {
+        history
+            .file_ms
+            .insert(format!("tests/test_ordinary_{i:02}.py"), 5.0);
+    }
+    fs::write(
+        &timings_path,
+        serde_json::to_string_pretty(&history).expect("serialize timings"),
+    )
+    .expect("write skewed timings");
+
+    // Warm multi-worker runs with strongly skewed LPT weights must still pass 100%.
+    for workers in [1usize, 2, 4] {
+        let rep = execute_cold_run(&make_cfg(workers))
+            .await
+            .expect("warm multi-worker run");
+        assert_eq!(
+            rep.exit_code, 0,
+            "{workers}w warm failures: {:?}",
+            rep.results
+        );
+        assert_eq!(rep.verdict, ExecVerdict::Pass);
+        assert_eq!(rep.passed, 46);
+    }
+}
+
+#[tokio::test]
+async fn failed_first_transactional_unit_recycles_worker_before_ordinary_django_unit() {
+    let Some(python) = find_pytest_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let log_path = tmp.path().join("exec_log.txt");
+    write_simulated_django_repo(&repo, Some(&log_path));
+
+    // Run 1: transactional file fails so `last_failed.json` records it for `--ff`.
+    write_rel(
+        &repo,
+        "tests/test_rollout_seed_fixture.py",
+        "import pytest\n\n@pytest.mark.django_db(transaction=True)\ndef test_tx_flushes():\n    assert False\n",
+    );
+    write_rel(
+        &repo,
+        "tests/test_ordinary.py",
+        "import pytest\n\n@pytest.mark.django_db\ndef test_ordinary_needs_seed():\n    assert True\n",
+    );
+
+    let base_cfg = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 30,
+        env_overrides: BTreeMap::from([("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())]),
+        ..RunConfig::default()
+    };
+
+    let rep1 = execute_cold_run(&base_cfg).await.expect("run 1");
+    assert_eq!(rep1.failed, 1);
+    assert_eq!(rep1.passed, 1);
+
+    // Fix the transactional test and clear the log, then run with `--ff` on 1 worker.
+    write_rel(
+        &repo,
+        "tests/test_rollout_seed_fixture.py",
+        "import pytest\n\n@pytest.mark.django_db(transaction=True)\ndef test_tx_flushes():\n    assert True\n",
+    );
+    let _ = fs::remove_file(&log_path);
+
+    let mut ff_cfg = base_cfg;
+    ff_cfg.failed_first = true;
+    let rep2 = execute_cold_run(&ff_cfg).await.expect("run 2 --ff");
+    assert_eq!(rep2.exit_code, 0, "--ff run failed: {:?}", rep2.results);
+    assert_eq!(rep2.verdict, ExecVerdict::Pass);
+    assert_eq!(rep2.passed, 2);
+
+    let lines: Vec<String> = fs::read_to_string(&log_path)
+        .expect("read exec log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(lines.len(), 2, "unexpected exec log: {lines:?}");
+    let first: Vec<&str> = lines[0].split('|').collect();
+    let second: Vec<&str> = lines[1].split('|').collect();
+    assert_eq!(first[1], "tx", "expected --ff to run transactional first");
+    assert_eq!(second[1], "ord", "expected ordinary test to run second");
+    assert_ne!(
+        first[0], second[0],
+        "supervisor must recycle worker into a fresh PID between --ff transactional and ordinary django_db units"
+    );
+}
+
+#[tokio::test]
+async fn warm_daemon_recycles_transactional_worker_before_subsequent_ordinary_django_run() {
+    let Some(python) = find_pytest_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let log_path = tmp.path().join("daemon_log.txt");
+    write_simulated_django_repo(&repo, Some(&log_path));
+
+    write_rel(
+        &repo,
+        "tests/test_tx.py",
+        "import pytest\n\n@pytest.mark.django_db(transaction=True)\ndef test_tx():\n    assert True\n",
+    );
+    write_rel(
+        &repo,
+        "tests/test_ord.py",
+        "import pytest\n\n@pytest.mark.django_db\ndef test_ord():\n    assert True\n",
+    );
+
+    let serve_cfg = DaemonServeConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        config_file: None,
+        markers: None,
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        sqlite_template: false,
+        extra_pytest_args: vec!["-p".to_owned(), "no:django".to_owned()],
+    };
+
+    let server_handle = tokio::spawn(async move { serve_daemon(serve_cfg).await });
+
+    let mut ready = false;
+    for _ in 0..120 {
+        if matches!(
+            daemon_status(&repo, &python, SlotRole::Agent, Some(&cache)).await,
+            Ok(DaemonResponse::Status {
+                workers_total: 1,
+                ..
+            })
+        ) {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(ready, "daemon must become ready");
+
+    let make_run_cfg = |target: &str| RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        targets: vec![target.to_owned()],
+        workers: Some(1),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 30,
+        extra_pytest_args: vec!["-p".to_owned(), "no:django".to_owned()],
+        ..RunConfig::default()
+    };
+
+    // Always stop the daemon before asserting results.
+    let run1 = execute_via_daemon(&make_run_cfg("tests/test_tx.py")).await;
+    let run2 = execute_via_daemon(&make_run_cfg("tests/test_ord.py")).await;
+
+    let _ = daemon_stop(&repo, &python, SlotRole::Agent, Some(&cache)).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server_handle).await;
+
+    let r1 = run1.expect("daemon run 1");
+    assert_eq!(r1.exit_code, 0, "daemon run 1 failed: {:?}", r1.results);
+    let r2 = run2.expect("daemon run 2");
+    assert_eq!(r2.exit_code, 0, "daemon run 2 failed: {:?}", r2.results);
+    assert_eq!(r2.passed, 1);
+
+    let lines: Vec<String> = fs::read_to_string(&log_path)
+        .expect("read daemon log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(lines.len(), 2, "unexpected daemon log: {lines:?}");
+    let first: Vec<&str> = lines[0].split('|').collect();
+    let second: Vec<&str> = lines[1].split('|').collect();
+    assert_eq!(first[1], "tx");
+    assert_eq!(second[1], "ord");
+    assert_ne!(
+        first[0], second[0],
+        "warm daemon must recycle transactional worker before serving ordinary django_db run"
+    );
+}
+
+#[tokio::test]
+async fn real_pytest_django_session_seeded_rows_survive_heavy_transactional_file() {
+    let Some(python) = find_django_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("django_repo");
+    let cache = tmp.path().join("cache");
+
+    write_rel(
+        &repo,
+        "pytest.ini",
+        "[pytest]\nDJANGO_SETTINGS_MODULE = settings\ntestpaths = tests\n",
+    );
+    write_rel(
+        &repo,
+        "settings.py",
+        concat!(
+            "SECRET_KEY = 'test-secret'\n",
+            "USE_TZ = True\n",
+            "INSTALLED_APPS = [\n",
+            "    'django.contrib.contenttypes',\n",
+            "    'django.contrib.auth',\n",
+            "]\n",
+            "DATABASES = {\n",
+            "    'default': {\n",
+            "        'ENGINE': 'django.db.backends.sqlite3',\n",
+            "        'NAME': ':memory:',\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+    write_rel(
+        &repo,
+        "tests/conftest.py",
+        concat!(
+            "import pytest\n",
+            "from django.contrib.auth.models import Group\n\n",
+            "@pytest.fixture(scope='session')\n",
+            "def django_db_setup(django_db_setup, django_db_blocker):\n",
+            "    with django_db_blocker.unblock():\n",
+            "        Group.objects.get_or_create(name='session-seeded-admission')\n",
+        ),
+    );
+
+    let mut tx_tests =
+        String::from("import pytest\nfrom django.contrib.auth.models import Group\n\n");
+    for i in 0..12 {
+        tx_tests.push_str(&format!(
+            "@pytest.mark.django_db(transaction=True)\ndef test_tx_flush_{i:02}():\n    Group.objects.create(name='tx-{i:02}')\n    assert Group.objects.filter(name='tx-{i:02}').exists()\n\n"
+        ));
+    }
+    write_rel(&repo, "tests/test_rollout_seed_fixture.py", &tx_tests);
+
+    for i in 0..4 {
+        write_rel(
+            &repo,
+            &format!("tests/test_ordinary_{i:02}.py"),
+            concat!(
+                "import pytest\n",
+                "from django.contrib.auth.models import Group\n\n",
+                "@pytest.mark.django_db\n",
+                "def test_sees_session_seed():\n",
+                "    assert Group.objects.filter(name='session-seeded-admission').exists()\n",
+            ),
+        );
+    }
+
+    for workers in [1usize, 2] {
+        let cfg = RunConfig {
+            project_root: repo.clone(),
+            python_exe: python.clone(),
+            workers: Some(workers),
+            role: SlotRole::Agent,
+            cache_dir: Some(cache.clone()),
+            test_timeout_secs: 60,
+            ..RunConfig::default()
+        };
+        let rep = execute_cold_run(&cfg).await.expect("real django run");
+        assert_eq!(
+            rep.exit_code, 0,
+            "real pytest-django {workers}w failures: {:?}",
+            rep.results
+        );
+        assert_eq!(rep.verdict, ExecVerdict::Pass);
+        assert_eq!(rep.passed, 16);
+    }
+}

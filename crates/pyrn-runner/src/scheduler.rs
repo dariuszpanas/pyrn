@@ -365,6 +365,9 @@ pub struct WorkUnit {
     pub retry_attempt: u32,
     /// When `true`, scheduled strictly ahead of non-priority units (used by `--ff` / `--failed-first`).
     pub priority: bool,
+    /// True when any file in this unit uses transactional Django DB semantics
+    /// (`django_db(transaction=True)`, `transactional_db`, `TransactionTestCase`, etc.).
+    pub has_transactional_django_db: bool,
     /// Subset of `paths` discovered speculatively via directory traversal under a custom
     /// `pytest_collect_file` hook rather than targeted explicitly as files.
     pub speculative_custom_paths: Vec<String>,
@@ -616,6 +619,8 @@ pub struct AffinityWorkQueue {
     worker_group_files: HashSet<String>,
     module_fixture_files: HashSet<String>,
     serial_files: HashSet<String>,
+    sqlite_django_files: HashSet<String>,
+    transactional_django_files: HashSet<String>,
     allow_module_fixture_sharding: bool,
 }
 
@@ -832,6 +837,8 @@ impl AffinityWorkQueue {
         let mut package_fixture_files = HashMap::new();
         let mut module_fixture_files = HashSet::new();
         let mut serial_files = HashSet::new();
+        let mut sqlite_django_files = HashSet::new();
+        let mut transactional_django_files = HashSet::new();
         for f in files {
             if !f.package_fixture_roots.is_empty() {
                 package_fixture_files.insert(f.rel_path.clone(), f.package_fixture_roots.clone());
@@ -841,6 +848,12 @@ impl AffinityWorkQueue {
             }
             if f.lane == ResourceLane::SerialExternal {
                 serial_files.insert(f.rel_path.clone());
+            }
+            if f.lane == ResourceLane::SqliteDjango {
+                sqlite_django_files.insert(f.rel_path.clone());
+            }
+            if f.has_transactional_django_db {
+                transactional_django_files.insert(f.rel_path.clone());
             }
         }
 
@@ -884,11 +897,13 @@ impl AffinityWorkQueue {
             let mut combined_explicit = Vec::new();
             let mut combined_exclude = Vec::new();
             let mut group_speculative = Vec::new();
+            let mut group_transactional_django_db = false;
             for f in &group {
                 lane = strictest_lane(lane, f.lane);
                 if f.lane != ResourceLane::SerialExternal {
                     parallel_lane = strictest_lane(parallel_lane, f.lane);
                 }
+                group_transactional_django_db |= f.has_transactional_django_db;
                 est_ms += estimate_file_ms(f, history);
                 paths.push(f.rel_path.clone());
                 if f.speculative_custom_file {
@@ -925,6 +940,7 @@ impl AffinityWorkQueue {
                 estimated_ms: est_ms,
                 retry_attempt: 0,
                 priority: group_priority,
+                has_transactional_django_db: group_transactional_django_db,
                 speculative_custom_paths: group_speculative,
             };
             if let Some(groups) = inventory_groups
@@ -1105,6 +1121,7 @@ impl AffinityWorkQueue {
                         estimated_ms: shard_est_ms,
                         retry_attempt: 0,
                         priority: is_priority,
+                        has_transactional_django_db: f.has_transactional_django_db,
                         speculative_custom_paths: if f.speculative_custom_file {
                             vec![f.rel_path.clone()]
                         } else {
@@ -1132,7 +1149,8 @@ impl AffinityWorkQueue {
                     exclude_nodeids: None,
                     estimated_ms: est_ms,
                     retry_attempt: 0,
-                    priority: true,
+                    priority: !f.has_transactional_django_db,
+                    has_transactional_django_db: f.has_transactional_django_db,
                     speculative_custom_paths: if f.speculative_custom_file {
                         vec![f.rel_path.clone()]
                     } else {
@@ -1208,6 +1226,7 @@ impl AffinityWorkQueue {
                     estimated_ms: shard_est_ms,
                     retry_attempt: 0,
                     priority: is_priority,
+                    has_transactional_django_db: f.has_transactional_django_db,
                     speculative_custom_paths: if f.speculative_custom_file {
                         vec![f.rel_path.clone()]
                     } else {
@@ -1267,6 +1286,10 @@ impl AffinityWorkQueue {
         serial_units.sort_by(|a, b| {
             b.priority
                 .cmp(&a.priority)
+                .then_with(|| {
+                    a.has_transactional_django_db
+                        .cmp(&b.has_transactional_django_db)
+                })
                 .then_with(|| b.estimated_ms.total_cmp(&a.estimated_ms))
                 .then_with(|| a.unit_id.cmp(&b.unit_id))
         });
@@ -1364,6 +1387,8 @@ impl AffinityWorkQueue {
             worker_group_files: worker_groups.keys().cloned().collect(),
             module_fixture_files,
             serial_files,
+            sqlite_django_files,
+            transactional_django_files,
             allow_module_fixture_sharding,
         };
         (queue, total_hermetic, total_sqlite)
@@ -1419,7 +1444,8 @@ impl AffinityWorkQueue {
 
     /// Place units that still need cache-seed tracing ahead of 100%-permanently-tainted units
     /// so workers finish traced units before disarming monitoring, avoiding unnecessary recycles.
-    /// Preserves explicit `priority` units and relative order within each group.
+    /// Preserves explicit `priority` units, keeps transactional Django DB units after ordinary
+    /// Django DB units, and preserves relative order within each group.
     pub(crate) fn prefer_cacheable_before_tainted(
         &mut self,
         untraced_tainted_files: &BTreeSet<String>,
@@ -1436,17 +1462,13 @@ impl AffinityWorkQueue {
                     && !u.paths.is_empty()
                     && u.paths.iter().all(|p| untraced_tainted_files.contains(p))
             };
-            let mut front = VecDeque::with_capacity(lane.len());
-            let mut back = VecDeque::new();
-            while let Some(u) = lane.pop_front() {
-                if is_all_tainted(&u) {
-                    back.push_back(u);
-                } else {
-                    front.push_back(u);
-                }
-            }
-            front.extend(back);
-            *lane = front;
+            lane.make_contiguous().sort_by_key(|u| {
+                (
+                    !u.priority,
+                    !u.priority && u.has_transactional_django_db,
+                    is_all_tainted(u),
+                )
+            });
         };
         reorder(&mut self.hermetic);
         reorder(&mut self.sqlite_django);
@@ -1809,6 +1831,28 @@ impl AffinityWorkQueue {
             .any(|path| self.worker_group_files.contains(path))
     }
 
+    pub(crate) fn has_transactional_django_metadata(&self) -> bool {
+        !self.transactional_django_files.is_empty()
+    }
+
+    pub(crate) fn paths_have_transactional_django_db(&self, paths: &[String]) -> bool {
+        paths
+            .iter()
+            .any(|path| self.transactional_django_files.contains(path))
+    }
+
+    pub(crate) fn paths_have_ordinary_sqlite_django(&self, paths: &[String]) -> bool {
+        paths.iter().any(|path| {
+            self.sqlite_django_files.contains(path)
+                && !self.transactional_django_files.contains(path)
+        })
+    }
+
+    pub(crate) fn unit_requires_clean_django_worker(&self, unit: &WorkUnit) -> bool {
+        (unit.lane == ResourceLane::SqliteDjango && !unit.has_transactional_django_db)
+            || self.paths_have_ordinary_sqlite_django(&unit.paths)
+    }
+
     pub fn register_worker_slot(
         &mut self,
         slot_index: usize,
@@ -2093,56 +2137,63 @@ impl AffinityWorkQueue {
                         })
                 };
 
-            let mut find_compatible_pos =
-                |dq: &VecDeque<WorkUnit>, avoid_stranding: bool| -> Option<usize> {
-                    let is_ok = |u: &WorkUnit| -> bool {
-                        if !worker_compatible_with_paths(
-                            loaded_subdir_conftests,
-                            tainted_dynamic_plugin,
-                            &u.paths,
-                            scopes,
-                        ) {
+            let mut find_compatible_pos = |dq: &VecDeque<WorkUnit>,
+                                           avoid_stranding: bool|
+             -> Option<usize> {
+                let is_ok = |u: &WorkUnit| -> bool {
+                    if !worker_compatible_with_paths(
+                        loaded_subdir_conftests,
+                        tainted_dynamic_plugin,
+                        &u.paths,
+                        scopes,
+                    ) {
+                        return false;
+                    }
+                    if avoid_stranding && is_clean_general && !other_clean_general_exists {
+                        let req = unit_req_conftests(u);
+                        if !req.is_empty() && would_strand_other_unit(&req, &u.unit_id) {
                             return false;
                         }
-                        if avoid_stranding && is_clean_general && !other_clean_general_exists {
-                            let req = unit_req_conftests(u);
-                            if !req.is_empty() && would_strand_other_unit(&req, &u.unit_id) {
-                                return false;
-                            }
-                        }
-                        true
-                    };
-
-                    // Priority work is a prefix in every lane unless a recovery
-                    // put ordinary work ahead of it. Searching the full tail for
-                    // every dispatch makes even a queue with no priorities quadratic.
-                    if let Some(pos) = dq
-                        .iter()
-                        .take_while(|u| u.priority || self.interleaved_priorities)
-                        .position(|u| u.priority && is_ok(u))
-                    {
-                        return Some(pos);
                     }
-                    if !warm_files.is_empty() && dq.len() > 1 {
-                        let window = dq.len().min(32);
-                        if let Some(pos) = dq.iter().take(window).position(|u| {
-                            is_ok(u) && u.paths.iter().all(|p| warm_files.contains(p))
-                        }) {
-                            return Some(pos);
-                        }
-                    }
-                    // Don't adopt a narrower conftest scope to bypass a partial
-                    // file. The worker may be needed for that file on its next pop.
-                    if let Some(placement) = &mut self.reflection_placement
-                        && let Some(pos) =
-                            placement.preferred_position(slot_index, dq, is_ok, |u| {
-                                unit_req_conftests(u).is_subset(loaded_subdir_conftests)
-                            })
-                    {
-                        return Some(pos);
-                    }
-                    dq.iter().position(is_ok)
+                    true
                 };
+
+                // Priority work is a prefix in every lane unless a recovery
+                // put ordinary work ahead of it. Searching the full tail for
+                // every dispatch makes even a queue with no priorities quadratic.
+                if let Some(pos) = dq
+                    .iter()
+                    .take_while(|u| u.priority || self.interleaved_priorities)
+                    .position(|u| u.priority && is_ok(u))
+                {
+                    return Some(pos);
+                }
+                if !warm_files.is_empty() && dq.len() > 1 {
+                    let window = dq.len().min(32);
+                    let allow_transactional = dq
+                        .iter()
+                        .take(window)
+                        .find(|u| is_ok(u))
+                        .is_none_or(|first| first.has_transactional_django_db);
+                    if let Some(pos) = dq.iter().take(window).position(|u| {
+                        is_ok(u)
+                            && (allow_transactional || !u.has_transactional_django_db)
+                            && u.paths.iter().all(|p| warm_files.contains(p))
+                    }) {
+                        return Some(pos);
+                    }
+                }
+                // Don't adopt a narrower conftest scope to bypass a partial
+                // file. The worker may be needed for that file on its next pop.
+                if let Some(placement) = &mut self.reflection_placement
+                    && let Some(pos) = placement.preferred_position(slot_index, dq, is_ok, |u| {
+                        unit_req_conftests(u).is_subset(loaded_subdir_conftests)
+                    })
+                {
+                    return Some(pos);
+                }
+                dq.iter().position(is_ok)
+            };
 
             if worker_lane == ResourceLane::SerialExternal {
                 find_compatible_pos(serial_q, false).map(SelectedQueue::Serial)
@@ -2255,11 +2306,11 @@ impl AffinityWorkQueue {
             }
             if !warm_files.is_empty() && dq.len() > 1 {
                 let window = dq.len().min(16);
-                if let Some(pos) = dq
-                    .iter()
-                    .take(window)
-                    .position(|u| u.paths.iter().all(|p| warm_files.contains(p)))
-                {
+                let allow_transactional = dq.front().is_none_or(|u| u.has_transactional_django_db);
+                if let Some(pos) = dq.iter().take(window).position(|u| {
+                    (allow_transactional || !u.has_transactional_django_db)
+                        && u.paths.iter().all(|p| warm_files.contains(p))
+                }) {
                     return dq.remove(pos);
                 }
             }
@@ -3028,27 +3079,30 @@ fn merge_and_sort_lane(
     let empty_ids: HashSet<String> = empty_units
         .iter_mut()
         .map(|u| {
-            if defer_empty {
+            if defer_empty || u.has_transactional_django_db {
                 u.priority = false;
             }
             u.unit_id.clone()
         })
         .collect();
     units.extend(empty_units);
-    let tier = |u: &WorkUnit| -> u8 {
+    let sort_key = |u: &WorkUnit| -> (u8, bool, u8) {
         let is_empty = empty_ids.contains(&u.unit_id);
-        match (u.priority, defer_empty, is_empty) {
-            (true, _, false) => 0,
-            (_, true, false) if heavy_ids.contains(&u.unit_id) => 1,
-            (_, true, true) => 2,
-            (_, true, false) => 3,
-            (true, false, true) => 1,
-            (false, false, _) => 2,
+        if u.priority && !is_empty {
+            return (0, u.has_transactional_django_db, 0);
         }
+        let sub_tier = match (defer_empty, is_empty) {
+            (true, false) if heavy_ids.contains(&u.unit_id) => 0,
+            (true, true) => 1,
+            (true, false) => 2,
+            (false, true) => 0,
+            (false, false) => 1,
+        };
+        (1, u.has_transactional_django_db, sub_tier)
     };
     units.sort_by(|a, b| {
-        tier(a)
-            .cmp(&tier(b))
+        sort_key(a)
+            .cmp(&sort_key(b))
             .then_with(|| b.estimated_ms.total_cmp(&a.estimated_ms))
             .then_with(|| a.unit_id.cmp(&b.unit_id))
     });
@@ -3145,11 +3199,15 @@ fn batch_small_units(
             paths.contains(path) || history.collection_reflection.contains(path)
         })
     };
-    // Preserve path locality within each class and only look up each path once
-    // during sorting, including when the timing history is large.
-    small.sort_by(|a, b| a.paths.cmp(&b.paths));
+    // Preserve path locality within each class and keep transactional Django DB
+    // files separated from ordinary Django DB files so batches never mix them.
+    small.sort_by(|a, b| {
+        a.has_transactional_django_db
+            .cmp(&b.has_transactional_django_db)
+            .then_with(|| a.paths.cmp(&b.paths))
+    });
     if active_hints.is_some() {
-        small.sort_by_cached_key(reflective);
+        small.sort_by_cached_key(|u| (u.has_transactional_django_db, reflective(u)));
     }
 
     let n = small.len();
@@ -3185,6 +3243,7 @@ fn batch_small_units(
                  speculative: &mut Vec<String>,
                  ms: &mut f64,
                  lane: ResourceLane,
+                 has_transactional_django_db: bool,
                  out: &mut Vec<WorkUnit>,
                  nid: &mut usize| {
         if paths.is_empty() {
@@ -3201,6 +3260,7 @@ fn batch_small_units(
             estimated_ms: *ms,
             retry_attempt: 0,
             priority: false,
+            has_transactional_django_db,
             speculative_custom_paths: std::mem::take(speculative),
         });
         *nid += 1;
@@ -3216,6 +3276,7 @@ fn batch_small_units(
         let mut current_lane = ResourceLane::Hermetic;
         let mut current_conftests: Option<BTreeSet<PathBuf>> = None;
         let mut current_reflective = false;
+        let mut current_transactional = false;
 
         for _ in 0..target_len {
             let Some(u) = small_iter.next() else {
@@ -3223,17 +3284,20 @@ fn batch_small_units(
             };
             let u_conftests = unit_non_isolated_conftests(&u, file_conftest_scopes).cloned();
             let u_reflective = reflective(&u);
+            let u_transactional = u.has_transactional_django_db;
             let would_exceed = !current_paths.is_empty()
                 && (current_ms + u.estimated_ms > BATCH_MAX_MS
                     || current_lane != u.lane
                     || current_conftests != u_conftests
-                    || current_reflective != u_reflective);
+                    || current_reflective != u_reflective
+                    || current_transactional != u_transactional);
             if would_exceed {
                 flush(
                     &mut current_paths,
                     &mut current_speculative,
                     &mut current_ms,
                     current_lane,
+                    current_transactional,
                     &mut kept,
                     next_id,
                 );
@@ -3241,6 +3305,7 @@ fn batch_small_units(
             current_lane = u.lane;
             current_conftests = u_conftests;
             current_reflective = u_reflective;
+            current_transactional = u_transactional;
             current_paths.extend(u.paths);
             current_speculative.extend(u.speculative_custom_paths);
             current_ms += u.estimated_ms;
@@ -3250,6 +3315,7 @@ fn batch_small_units(
             &mut current_speculative,
             &mut current_ms,
             current_lane,
+            current_transactional,
             &mut kept,
             next_id,
         );
@@ -3267,17 +3333,26 @@ fn batch_empty_candidate_units(
     if units.len() <= 1 {
         return units;
     }
-    units.sort_by(|a, b| a.paths.cmp(&b.paths));
+    units.sort_by(|a, b| {
+        a.has_transactional_django_db
+            .cmp(&b.has_transactional_django_db)
+            .then_with(|| a.paths.cmp(&b.paths))
+    });
     let mut out = Vec::new();
     let mut cur_paths = Vec::new();
     let mut cur_speculative = Vec::new();
     let mut cur_ms = 0.0f64;
     let mut cur_conftests: Option<BTreeSet<PathBuf>> = None;
+    let mut cur_transactional = false;
+    let mut cur_priority = true;
     let lane = units[0].lane;
     for u in units {
         let u_conftests = unit_non_isolated_conftests(&u, file_conftest_scopes).cloned();
         if !cur_paths.is_empty()
-            && (cur_paths.len() >= EMPTY_BATCH_MAX_FILES || cur_conftests != u_conftests)
+            && (cur_paths.len() >= EMPTY_BATCH_MAX_FILES
+                || cur_conftests != u_conftests
+                || cur_transactional != u.has_transactional_django_db
+                || cur_priority != u.priority)
         {
             out.push(WorkUnit {
                 unit_id: format!("u{:04}", *next_id),
@@ -3289,13 +3364,16 @@ fn batch_empty_candidate_units(
                 exclude_nodeids: None,
                 estimated_ms: cur_ms,
                 retry_attempt: 0,
-                priority: true,
+                priority: cur_priority,
+                has_transactional_django_db: cur_transactional,
                 speculative_custom_paths: std::mem::take(&mut cur_speculative),
             });
             *next_id += 1;
             cur_ms = 0.0;
         }
         cur_conftests = u_conftests;
+        cur_transactional = u.has_transactional_django_db;
+        cur_priority = u.priority;
         cur_paths.extend(u.paths);
         cur_speculative.extend(u.speculative_custom_paths);
         cur_ms += u.estimated_ms;
@@ -3311,7 +3389,8 @@ fn batch_empty_candidate_units(
             exclude_nodeids: None,
             estimated_ms: cur_ms,
             retry_attempt: 0,
-            priority: true,
+            priority: cur_priority,
+            has_transactional_django_db: cur_transactional,
             speculative_custom_paths: cur_speculative,
         });
         *next_id += 1;
@@ -3706,6 +3785,7 @@ mod tests {
             estimated_tests,
             line_count: 100,
             has_module_fixture: false,
+            has_transactional_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         }
@@ -3989,6 +4069,7 @@ mod tests {
             estimated_tests: 44,
             line_count: 60,
             has_module_fixture: false,
+            has_transactional_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         };
@@ -4093,6 +4174,7 @@ mod tests {
                 estimated_tests: 5,
                 line_count: 50,
                 has_module_fixture: false,
+                has_transactional_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             },
@@ -4103,6 +4185,7 @@ mod tests {
                 estimated_tests: 100,
                 line_count: 800,
                 has_module_fixture: false,
+                has_transactional_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             },
@@ -4113,6 +4196,7 @@ mod tests {
                 estimated_tests: 50,
                 line_count: 1500,
                 has_module_fixture: false,
+                has_transactional_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             },
@@ -4150,6 +4234,7 @@ mod tests {
                 estimated_tests: 10,
                 line_count: 100,
                 has_module_fixture: false,
+                has_transactional_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             });
@@ -4162,6 +4247,7 @@ mod tests {
             estimated_tests: 80,
             line_count: 1800,
             has_module_fixture: false,
+            has_transactional_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         });
@@ -4188,6 +4274,7 @@ mod tests {
                 estimated_tests: 4,
                 line_count: 40,
                 has_module_fixture: false,
+                has_transactional_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             },
@@ -4198,6 +4285,7 @@ mod tests {
                 estimated_tests: 4,
                 line_count: 40,
                 has_module_fixture: false,
+                has_transactional_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             },
@@ -4301,6 +4389,7 @@ mod tests {
                 estimated_tests: 120,
                 line_count: 1000,
                 has_module_fixture: false,
+                has_transactional_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             },
@@ -4311,6 +4400,7 @@ mod tests {
                 estimated_tests: 1,
                 line_count: 10,
                 has_module_fixture: false,
+                has_transactional_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             },
@@ -4343,6 +4433,7 @@ mod tests {
             estimated_tests: 1,
             line_count: 20,
             has_module_fixture: false,
+            has_transactional_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         }];
@@ -4558,6 +4649,7 @@ mod tests {
                 estimated_tests: 5,
                 line_count: 30,
                 has_module_fixture: false,
+                has_transactional_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             })
@@ -4703,6 +4795,7 @@ mod tests {
                 estimated_tests: 1,
                 line_count: 1,
                 has_module_fixture: false,
+                has_transactional_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             })
@@ -4750,6 +4843,7 @@ mod tests {
                 _ => 10,
             },
             has_module_fixture: false,
+            has_transactional_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         });
@@ -4930,6 +5024,7 @@ def ordinary(fn):
                     estimated_tests: 1,
                     line_count: 1,
                     has_module_fixture: false,
+                    has_transactional_django_db: false,
                     package_fixture_roots: Vec::new(),
                     speculative_custom_file: false,
                 }
@@ -4952,6 +5047,7 @@ def ordinary(fn):
             estimated_tests: 1,
             line_count: 10,
             has_module_fixture: false,
+            has_transactional_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         });
@@ -5057,6 +5153,7 @@ def ordinary(fn):
                 estimated_tests: 10,
                 line_count: 80,
                 has_module_fixture: false,
+                has_transactional_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             })
@@ -5198,6 +5295,7 @@ def ordinary(fn):
                 estimated_tests: 1,
                 line_count: 6,
                 has_module_fixture: true,
+                has_transactional_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             },
@@ -5208,6 +5306,7 @@ def ordinary(fn):
                 estimated_tests: 1,
                 line_count: 4,
                 has_module_fixture: true,
+                has_transactional_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             },
@@ -5243,6 +5342,7 @@ def ordinary(fn):
             estimated_tests: 4,
             line_count: 25,
             has_module_fixture: false,
+            has_transactional_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         };
@@ -5325,6 +5425,7 @@ def ordinary(fn):
                 estimated_tests: 1,
                 line_count: 2,
                 has_module_fixture: false,
+                has_transactional_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             }
@@ -5360,5 +5461,230 @@ def ordinary(fn):
                 "test_c_tainted.py",
             ]
         );
+    }
+
+    #[test]
+    fn sqlite_django_orders_ordinary_before_heavy_transactional_and_preserves_lpt_within_tiers() {
+        let mk = |path: &str, est_tests: usize, tx: bool| DiscoveredFile {
+            rel_path: path.to_owned(),
+            abs_path: PathBuf::from(path),
+            lane: ResourceLane::SqliteDjango,
+            estimated_tests: est_tests,
+            line_count: 50,
+            has_module_fixture: false,
+            has_transactional_django_db: tx,
+            package_fixture_roots: Vec::new(),
+            speculative_custom_file: false,
+        };
+        let files = vec![
+            mk("tests/test_tx_huge.py", 40, true),
+            mk("tests/test_tx_medium.py", 10, true),
+            mk("tests/test_ord_tiny.py", 1, false),
+            mk("tests/test_ord_medium.py", 5, false),
+        ];
+        let mut history = TimingHistory::default();
+        history
+            .file_ms
+            .insert("tests/test_tx_huge.py".into(), 30_000.0);
+        history
+            .file_ms
+            .insert("tests/test_tx_medium.py".into(), 5_000.0);
+        history
+            .file_ms
+            .insert("tests/test_ord_tiny.py".into(), 10.0);
+        history
+            .file_ms
+            .insert("tests/test_ord_medium.py".into(), 200.0);
+
+        let (queue, _, sqlite_units) =
+            AffinityWorkQueue::build(&files, &history, 4, false, None, None);
+        assert_eq!(sqlite_units, 4);
+        let order: Vec<(&str, bool)> = queue
+            .sqlite_django
+            .iter()
+            .map(|u| (u.paths[0].as_str(), u.has_transactional_django_db))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("tests/test_ord_medium.py", false),
+                ("tests/test_ord_tiny.py", false),
+                ("tests/test_tx_huge.py", true),
+                ("tests/test_tx_medium.py", true),
+            ]
+        );
+
+        // Warm sticky affinity must never pull a transactional unit ahead of an ordinary one.
+        let mut sticky_q = queue;
+        let warm = HashSet::from(["tests/test_tx_huge.py".to_owned()]);
+        let first = sticky_q
+            .pop_for_sticky(ResourceLane::SqliteDjango, &warm)
+            .expect("first unit");
+        assert!(!first.has_transactional_django_db);
+        assert_eq!(first.paths, vec!["tests/test_ord_medium.py"]);
+    }
+
+    #[test]
+    fn small_unit_batching_never_mixes_ordinary_and_transactional_django_files() {
+        let mut files = Vec::new();
+        let mut history = TimingHistory::default();
+        for i in 0..12 {
+            let is_tx = i % 3 == 0;
+            let rel = format!("tests/test_db_{i:02}.py");
+            history.file_ms.insert(rel.clone(), 20.0);
+            files.push(DiscoveredFile {
+                rel_path: rel.clone(),
+                abs_path: PathBuf::from(&rel),
+                lane: ResourceLane::SqliteDjango,
+                estimated_tests: 1,
+                line_count: 10,
+                has_module_fixture: false,
+                has_transactional_django_db: is_tx,
+                package_fixture_roots: Vec::new(),
+                speculative_custom_file: false,
+            });
+        }
+        let tx_paths: HashSet<&str> = files
+            .iter()
+            .filter(|f| f.has_transactional_django_db)
+            .map(|f| f.rel_path.as_str())
+            .collect();
+
+        let (queue, _, _) = AffinityWorkQueue::build(&files, &history, 1, false, None, None);
+        assert!(
+            queue.sqlite_django.len() < files.len(),
+            "expected small files to batch"
+        );
+        let mut saw_transactional = false;
+        for unit in &queue.sqlite_django {
+            let all_tx = unit.paths.iter().all(|p| tx_paths.contains(p.as_str()));
+            let none_tx = unit.paths.iter().all(|p| !tx_paths.contains(p.as_str()));
+            assert!(
+                all_tx || none_tx,
+                "unit {:?} mixed ordinary and transactional Django files",
+                unit.paths
+            );
+            assert_eq!(unit.has_transactional_django_db, all_tx);
+            if unit.has_transactional_django_db {
+                saw_transactional = true;
+            } else {
+                assert!(
+                    !saw_transactional,
+                    "ordinary batch {:?} appeared after a transactional batch",
+                    unit.paths
+                );
+            }
+        }
+        assert!(saw_transactional);
+    }
+
+    #[test]
+    fn prefer_cacheable_before_tainted_never_promotes_transactional_ahead_of_ordinary() {
+        let mk = |path: &str, tx: bool| DiscoveredFile {
+            rel_path: path.to_owned(),
+            abs_path: PathBuf::from(path),
+            lane: ResourceLane::SqliteDjango,
+            estimated_tests: 2,
+            line_count: 20,
+            has_module_fixture: false,
+            has_transactional_django_db: tx,
+            package_fixture_roots: Vec::new(),
+            speculative_custom_file: false,
+        };
+        let files = vec![
+            mk("tests/test_ff_tx.py", true),
+            mk("tests/test_ord_tainted.py", false),
+            mk("tests/test_ord_clean.py", false),
+            mk("tests/test_tx_clean.py", true),
+            mk("tests/test_tx_tainted.py", true),
+        ];
+        let mut history = TimingHistory::default();
+        history.file_ms.insert("tests/test_ff_tx.py".into(), 100.0);
+        history
+            .file_ms
+            .insert("tests/test_ord_tainted.py".into(), 500.0);
+        history
+            .file_ms
+            .insert("tests/test_ord_clean.py".into(), 100.0);
+        history
+            .file_ms
+            .insert("tests/test_tx_clean.py".into(), 900.0);
+        history
+            .file_ms
+            .insert("tests/test_tx_tainted.py".into(), 1200.0);
+        let priority = BTreeSet::from(["tests/test_ff_tx.py".to_owned()]);
+        let (mut queue, _, _) = AffinityWorkQueue::build_with_nodeid_filters_and_priority(
+            &files,
+            &history,
+            2,
+            false,
+            &BTreeMap::new(),
+            None,
+            Some(&priority),
+        );
+        let tainted = BTreeSet::from([
+            "tests/test_ord_tainted.py".to_owned(),
+            "tests/test_tx_tainted.py".to_owned(),
+        ]);
+        queue.prefer_cacheable_before_tainted(&tainted);
+        let order: Vec<&str> = queue
+            .sqlite_django
+            .iter()
+            .map(|u| u.paths[0].as_str())
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                "tests/test_ff_tx.py",
+                "tests/test_ord_clean.py",
+                "tests/test_ord_tainted.py",
+                "tests/test_tx_clean.py",
+                "tests/test_tx_tainted.py",
+            ]
+        );
+    }
+
+    #[test]
+    fn package_group_propagates_transactional_django_flag_and_orders_after_ordinary_units() {
+        let mk = |path: &str, tx: bool, pkg: &[&str]| DiscoveredFile {
+            rel_path: path.to_owned(),
+            abs_path: PathBuf::from(path),
+            lane: ResourceLane::SqliteDjango,
+            estimated_tests: 2,
+            line_count: 20,
+            has_module_fixture: !pkg.is_empty(),
+            has_transactional_django_db: tx,
+            package_fixture_roots: pkg.iter().map(|s| (*s).to_owned()).collect(),
+            speculative_custom_file: false,
+        };
+        let files = vec![
+            mk("tests/pkg/test_pkg_ord.py", false, &["tests/pkg"]),
+            mk("tests/pkg/test_pkg_tx.py", true, &["tests/pkg"]),
+            mk("tests/test_standalone_ord.py", false, &[]),
+        ];
+        let mut history = TimingHistory::default();
+        history
+            .file_ms
+            .insert("tests/pkg/test_pkg_ord.py".into(), 1000.0);
+        history
+            .file_ms
+            .insert("tests/pkg/test_pkg_tx.py".into(), 5000.0);
+        history
+            .file_ms
+            .insert("tests/test_standalone_ord.py".into(), 10.0);
+
+        let (queue, _, sqlite_units) =
+            AffinityWorkQueue::build(&files, &history, 2, false, None, None);
+        assert_eq!(sqlite_units, 2);
+        assert!(!queue.sqlite_django[0].has_transactional_django_db);
+        assert_eq!(
+            queue.sqlite_django[0].paths,
+            vec!["tests/test_standalone_ord.py"]
+        );
+        assert!(queue.sqlite_django[1].has_transactional_django_db);
+        assert_eq!(queue.sqlite_django[1].paths.len(), 2);
+        // Mixed package unit contains both an ordinary and a transactional file, so it still
+        // requires a clean (non-flushed) Django worker before execution.
+        assert!(queue.unit_requires_clean_django_worker(&queue.sqlite_django[1]));
     }
 }

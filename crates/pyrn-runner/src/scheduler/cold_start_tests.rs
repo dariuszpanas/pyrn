@@ -82,6 +82,7 @@ fn cold_starts_keep_a_private_import_separate_from_heavy_work() {
             _ => 30,
         },
         has_module_fixture: false,
+        has_transactional_django_db: false,
         package_fixture_roots: Vec::new(),
         speculative_custom_file: false,
     });
@@ -125,6 +126,7 @@ fn cold_starts_move_an_intact_leaf_batch_only_when_a_slot_is_available() {
             estimated_tests: 2,
             line_count: if name == "plain" { 1000 } else { 10 },
             has_module_fixture: false,
+            has_transactional_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         });
@@ -229,6 +231,7 @@ fn cold_subprocess_helpers_fill_only_one_missing_first_wave_slot() {
         estimated_tests: 2,
         line_count,
         has_module_fixture: false,
+        has_transactional_django_db: false,
         package_fixture_roots: Vec::new(),
         speculative_custom_file: false,
     });
@@ -255,6 +258,7 @@ fn cold_subprocess_helpers_preserve_priority_affinity_and_measured_order() {
         estimated_tests: 2,
         line_count: if name == "once" { 1000 } else { 10 },
         has_module_fixture: name == "child",
+        has_transactional_django_db: false,
         package_fixture_roots: Vec::new(),
         speculative_custom_file: false,
     });

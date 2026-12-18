@@ -342,6 +342,11 @@ pub struct LiveWorker {
     /// True once this worker ran an untraced permanently-tainted unit or suspended monitoring
     /// on a tainted tail item; must recycle before executing any traced cacheable unit.
     pub ran_untraced_unit: bool,
+    /// True once this worker executed a transactional Django DB unit
+    /// (`django_db(transaction=True)`, `transactional_db`, `TransactionTestCase`, etc.);
+    /// must recycle before executing any ordinary `SqliteDjango` unit so transactional
+    /// table flushes cannot disrupt session-seeded DB rows.
+    pub ran_transactional_django: bool,
     /// True when this worker confirmed loading its boot `reflect_symbol_lines` table in `Hello`.
     pub reflect_lines_loaded: bool,
     /// Complete boot absence manifest, or `None` if the worker could not send it in `Hello`.
@@ -1088,6 +1093,7 @@ pub(crate) async fn spawn_worker_with_generation_and_sink(
         tainted_dynamic_plugin: false,
         output_closed: false,
         ran_untraced_unit: false,
+        ran_transactional_django: false,
         reflect_lines_loaded: hello.reflect_lines_loaded,
         boot_absent_assets: hello.boot_absent_assets,
         independent_conftests: hello.independent_conftests,
@@ -1711,6 +1717,7 @@ pub(crate) async fn spawn_worker_pool_with_sink(
             tainted_dynamic_plugin: false,
             output_closed: false,
             ran_untraced_unit: false,
+            ran_transactional_django: false,
             reflect_lines_loaded: hello.reflect_lines_loaded,
             boot_absent_assets: hello.boot_absent_assets,
             independent_conftests: hello.independent_conftests,
@@ -3602,18 +3609,28 @@ impl PoolExecState {
                         let paths = inventory
                             .as_ref()
                             .map_or(std::slice::from_ref(file), |u| u.paths.as_slice());
-                        let (conftest_scopes_snap, adopted) = {
+                        let (
+                            conftest_scopes_snap,
+                            adopted,
+                            rerun_is_transactional,
+                            rerun_needs_clean_django,
+                        ) = {
                             let q = self.shared_queue.lock().await;
                             (
                                 q.file_conftest_scopes().clone(),
                                 q.non_isolated_conftests_for_paths(paths),
+                                q.paths_have_transactional_django_db(paths),
+                                q.paths_have_ordinary_sqlite_django(paths),
                             )
                         };
                         while !remaining_nodeids.is_empty() {
                             let chosen_idx = worker_pool.iter().rposition(|cand| {
                                 worker_compatible_with_paths(
                                     &cand.loaded_subdir_conftests,
-                                    cand.needs_recycle() || (cfg.trace && cand.ran_untraced_unit),
+                                    cand.needs_recycle()
+                                        || (cfg.trace && cand.ran_untraced_unit)
+                                        || (rerun_needs_clean_django
+                                            && cand.ran_transactional_django),
                                     paths,
                                     &conftest_scopes_snap,
                                 )
@@ -3709,11 +3726,15 @@ impl PoolExecState {
                                 estimated_ms: 100.0,
                                 retry_attempt: attempt,
                                 priority: true,
+                                has_transactional_django_db: rerun_is_transactional,
                                 speculative_custom_paths: inventory
                                     .as_ref()
                                     .map(|u| u.speculative_custom_paths.clone())
                                     .unwrap_or_default(),
                             };
+                            if rerun_is_transactional {
+                                w.ran_transactional_django = true;
+                            }
                             let unit_cov_file =
                                 resolve_worker_unit_cov_file(&w, self.run_cov_shard_dir.as_deref());
                             let rerun_init_paths: Option<Vec<String>> = cfg
@@ -4412,6 +4433,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                         tainted_dynamic_plugin: false,
                         output_closed: false,
                         ran_untraced_unit: false,
+                        ran_transactional_django: false,
                         reflect_lines_loaded: hello.reflect_lines_loaded,
                         boot_absent_assets: hello.boot_absent_assets,
                         independent_conftests: hello.independent_conftests,
@@ -4472,6 +4494,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     tainted_dynamic_plugin: false,
                     output_closed: false,
                     ran_untraced_unit: false,
+                    ran_transactional_django: false,
                     reflect_lines_loaded: hello.reflect_lines_loaded,
                     boot_absent_assets: hello.boot_absent_assets,
                     independent_conftests: hello.independent_conftests,
@@ -4538,6 +4561,7 @@ async fn spawn_and_execute_cold_streaming_with_cancel(
                     tainted_dynamic_plugin: false,
                     output_closed: false,
                     ran_untraced_unit: false,
+                    ran_transactional_django: false,
                     reflect_lines_loaded: hello.reflect_lines_loaded,
                     boot_absent_assets: hello.boot_absent_assets,
                     independent_conftests: hello.independent_conftests,
@@ -5062,14 +5086,15 @@ async fn run_worker_loop(
             boot_guard.release();
             break decision;
         };
-        let (unit, shard_positions, collection) = match pop_decision {
+        let (unit, shard_positions, collection, unit_requires_clean_django) = match pop_decision {
             PopDecision::Run(u) => {
                 let q = queue.lock().await;
                 let adopted = q.non_isolated_conftests_for_paths(&u.paths);
                 worker.loaded_subdir_conftests.extend(adopted);
                 let positions = q.shard_positions(&u);
                 let collection = q.unit_collection(&u);
-                (u, positions, collection)
+                let requires_clean_django = q.unit_requires_clean_django_worker(&u);
+                (u, positions, collection, requires_clean_django)
             }
             PopDecision::RecycleWorker => {
                 let Some(fresh_w) = recycle_slot_worker(
@@ -5127,9 +5152,13 @@ async fn run_worker_loop(
             && untraced_tainted_files.as_ref().is_some_and(|set| {
                 !unit.paths.is_empty() && unit.paths.iter().all(|p| set.contains(p))
             });
+        let needs_django_recycle =
+            !collect_only && unit_requires_clean_django && worker.ran_transactional_django;
         // Never execute a traced cacheable unit on a worker that previously ran
-        // untraced code (which could have populated memoized dependency caches).
-        if trace && !unit_all_tainted && worker.ran_untraced_unit {
+        // untraced code (which could have populated memoized dependency caches),
+        // and never execute an ordinary Django DB unit on a worker that already
+        // executed a transactional Django DB unit (which flushes session-seeded rows).
+        if (trace && !unit_all_tainted && worker.ran_untraced_unit) || needs_django_recycle {
             queue.lock().await.push_front(unit);
             let Some(fresh_w) = recycle_slot_worker(
                 worker,
@@ -5154,6 +5183,7 @@ async fn run_worker_loop(
                 return (None, stats);
             };
             worker = fresh_w;
+            did_work = false;
             pending_changed_paths.clear();
             sent_reflect_lines =
                 boot_reflect_lines_match(&worker, &spawn_spec, reflect_symbol_lines.as_deref());
@@ -5162,6 +5192,9 @@ async fn run_worker_loop(
         let unit_trace = trace && !unit_all_tainted;
         if trace && !unit_trace {
             worker.ran_untraced_unit = true;
+        }
+        if !collect_only && unit.has_transactional_django_db {
+            worker.ran_transactional_django = true;
         }
         let changed_to_send = std::mem::take(&mut pending_changed_paths);
         for p in &changed_to_send {
@@ -5832,6 +5865,9 @@ async fn run_worker_loop(
                     let rseq = recovery_seq.fetch_add(1, Ordering::Relaxed);
                     requeued_paths += half_paths.len();
                     replacements.push(format!("bisect-{rseq:04}"));
+                    let half_transactional = q.paths_have_transactional_django_db(&half_paths)
+                        || (unit.has_transactional_django_db
+                            && !q.has_transactional_django_metadata());
                     q.push_front(WorkUnit {
                         unit_id: format!("bisect-{rseq:04}"),
                         lane: unit.lane,
@@ -5843,6 +5879,7 @@ async fn run_worker_loop(
                         estimated_ms: (unit.estimated_ms / 2.0).max(1.0),
                         retry_attempt: unit.retry_attempt + 1,
                         priority: true,
+                        has_transactional_django_db: half_transactional,
                         speculative_custom_paths: half_speculative,
                     });
                 }
@@ -5884,6 +5921,7 @@ async fn run_worker_loop(
                     estimated_ms: unit.estimated_ms,
                     retry_attempt: unit.retry_attempt + 1,
                     priority: true,
+                    has_transactional_django_db: unit.has_transactional_django_db,
                     speculative_custom_paths: unit.speculative_custom_paths.clone(),
                 });
             }
@@ -6007,7 +6045,7 @@ async fn run_worker_loop(
                     let mut sub_seq = 0usize;
                     while !attempt_remaining.is_empty() && worker_alive {
                         sub_seq += 1;
-                        let rerun_unit = WorkUnit {
+                        let mut rerun_unit = WorkUnit {
                             unit_id: format!("ff-r{attempt}-s{sub_seq}"),
                             lane: worker.lane,
                             paths: inventory
@@ -6020,22 +6058,35 @@ async fn run_worker_loop(
                             estimated_ms: 100.0,
                             retry_attempt: attempt,
                             priority: true,
+                            has_transactional_django_db: false,
                             speculative_custom_paths: inventory
                                 .as_ref()
                                 .map(|u| u.speculative_custom_paths.clone())
                                 .unwrap_or_default(),
                         };
-                        let (is_compat, adopted_conftests, collection) = {
+                        let (is_compat, adopted_conftests, collection, rerun_is_transactional) = {
                             let q = queue.lock().await;
+                            let rerun_is_transactional =
+                                q.paths_have_transactional_django_db(&rerun_unit.paths);
+                            let rerun_needs_clean_django =
+                                q.paths_have_ordinary_sqlite_django(&rerun_unit.paths);
                             let compat = worker_compatible_with_paths(
                                 &worker.loaded_subdir_conftests,
-                                worker.needs_recycle(),
+                                worker.needs_recycle()
+                                    || (rerun_needs_clean_django
+                                        && worker.ran_transactional_django),
                                 &rerun_unit.paths,
                                 q.file_conftest_scopes(),
                             );
                             let adopted = q.non_isolated_conftests_for_paths(&rerun_unit.paths);
-                            (compat, adopted, q.unit_collection(&rerun_unit))
+                            (
+                                compat,
+                                adopted,
+                                q.unit_collection(&rerun_unit),
+                                rerun_is_transactional,
+                            )
                         };
+                        rerun_unit.has_transactional_django_db = rerun_is_transactional;
                         if !is_compat {
                             let Some(fresh_w) = recycle_slot_worker(
                                 worker,
@@ -6078,6 +6129,9 @@ async fn run_worker_loop(
                         }
                         let rerun_cov_file =
                             resolve_worker_unit_cov_file(&worker, run_cov_shard_dir.as_deref());
+                        if rerun_is_transactional {
+                            worker.ran_transactional_django = true;
+                        }
                         let rerun = run_single_unit_for_flake(
                             &testrun_uid,
                             &mut worker,
@@ -6262,7 +6316,7 @@ async fn run_worker_loop(
         }
     }
 
-    if did_work {
+    if did_work || stats.units_run > 0 {
         stats.wall_active_ms = round3(active_t0.elapsed().as_secs_f64() * 1000.0);
     }
     stats.collect_ms = round3(stats.collect_ms);
@@ -7026,6 +7080,7 @@ mod tests {
             estimated_ms: 1.0,
             retry_attempt: 0,
             priority: false,
+            has_transactional_django_db: false,
             speculative_custom_paths: Vec::new(),
         };
         assert!(pending.take_unit(&unit).is_empty());
@@ -7282,6 +7337,7 @@ mod tests {
             line_count: 5,
             estimated_tests: 1,
             has_module_fixture: false,
+            has_transactional_django_db: false,
             package_fixture_roots: Vec::new(),
             speculative_custom_file: false,
         };

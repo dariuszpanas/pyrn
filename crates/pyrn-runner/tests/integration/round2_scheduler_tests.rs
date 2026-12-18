@@ -64,6 +64,7 @@ fn synthetic_file(
         estimated_tests,
         line_count,
         has_module_fixture,
+        has_transactional_django_db: false,
         package_fixture_roots: Vec::new(),
         speculative_custom_file: false,
     }

@@ -25,6 +25,7 @@ use walkdir::WalkDir;
 
 mod class_startup;
 pub(crate) mod collection_hooks;
+mod django;
 mod grouping;
 mod scalar_bindings;
 mod stdlib_digest;
@@ -42,6 +43,12 @@ pub struct DiscoveredFile {
     pub estimated_tests: usize,
     pub line_count: usize,
     pub has_module_fixture: bool,
+    /// True when this file uses transactional Django DB semantics
+    /// (`@pytest.mark.django_db(transaction=True|reset_sequences=True|serialized_rollback=True)`,
+    /// `transactional_db`, `django_db_reset_sequences`, `django_db_serialized_rollback`,
+    /// `live_server`, `TransactionTestCase`, `APITransactionTestCase`, `LiveServerTestCase`, etc.)
+    /// and must be scheduled after ordinary `django_db` units for `pytest-django` parity.
+    pub has_transactional_django_db: bool,
     /// Enclosing pytest `Package` directories (`<dir>/__init__.py`) whose `scope="package"`
     /// fixtures (directly, transitively, or via fail-closed dynamic/autouse conftest definitions)
     /// are active for this test file. Files sharing any package root are scheduled as a
@@ -64,6 +71,7 @@ const UNAMBIGUOUS_DJANGO_DB_INDICATORS: &[&str] = &[
     "TransactionTestCase",
     "LiveServerTestCase",
     "StaticLiveServerTestCase",
+    "ChannelsLiveServerTestCase",
     "APITestCase",
     "APITransactionTestCase",
     "django.test.TestCase",
@@ -6098,6 +6106,8 @@ pub(crate) struct ConftestFixtureDef {
     is_package_scope: bool,
     is_dynamic_scope: bool,
     has_dynamic_getfixturevalue: bool,
+    #[serde(skip)]
+    has_getfixturevalue_targets: bool,
     is_class_scope: bool,
     is_async: bool,
     autouse: bool,
@@ -6187,6 +6197,8 @@ struct EffectiveConftestModuleScope {
     module_names: BTreeSet<String>,
     package_names: BTreeSet<String>,
     class_names: BTreeSet<String>,
+    transactional_django_names: BTreeSet<String>,
+    live_server_names: BTreeSet<String>,
     known_safe_names: BTreeSet<String>,
     unresolved_imported_names: BTreeSet<String>,
     /// Fixture name -> enclosing pytest `Package` directories (`<dir>/__init__.py`) whose
@@ -6204,6 +6216,8 @@ struct EffectiveConftestModuleScope {
     applies_to_all_module: bool,
     applies_to_all_package: bool,
     applies_to_all_class: bool,
+    applies_to_all_transactional_django: bool,
+    applies_to_all_live_server: bool,
     has_unresolved_wildcard_or_plugin: bool,
     has_pytest_asyncio_plugin: bool,
     has_anyio_plugin: bool,
@@ -7104,6 +7118,7 @@ fn parse_conftest_module_fixtures_from_lines(
                         is_package_scope,
                         is_dynamic_scope,
                         has_dynamic_getfixturevalue: false,
+                        has_getfixturevalue_targets: false,
                         is_class_scope,
                         is_async,
                         autouse: meta.autouse,
@@ -7123,6 +7138,9 @@ fn parse_conftest_module_fixtures_from_lines(
                         let (gv_names, gv_dynamic) = extract_getfixturevalue_targets(part);
                         if let Some((_, def_idx)) = active_fixture_def {
                             if let Some(def) = defs.get_mut(def_idx) {
+                                if !gv_names.is_empty() || gv_dynamic {
+                                    def.has_getfixturevalue_targets = true;
+                                }
                                 for name in gv_names {
                                     if !def.params.contains(&name) {
                                         def.params.push(name);
@@ -7160,6 +7178,9 @@ fn parse_conftest_module_fixtures_from_lines(
             let (gv_names, gv_dynamic) = extract_getfixturevalue_targets(code);
             if let Some((_, def_idx)) = active_fixture_def {
                 if let Some(def) = defs.get_mut(def_idx) {
+                    if !gv_names.is_empty() || gv_dynamic {
+                        def.has_getfixturevalue_targets = true;
+                    }
                     for name in gv_names {
                         if !def.params.contains(&name) {
                             def.params.push(name);
@@ -21419,6 +21440,7 @@ fn make_plugin_fixture_with_deps(
         is_package_scope,
         is_dynamic_scope: false,
         has_dynamic_getfixturevalue: false,
+        has_getfixturevalue_targets: false,
         is_class_scope,
         is_async: false,
         autouse,
@@ -24927,6 +24949,17 @@ fn resolve_effective_conftest_module_scope<'a>(
         let mut module_names: BTreeSet<String> = BTreeSet::new();
         let mut package_names: BTreeSet<String> = BTreeSet::new();
         let mut class_names: BTreeSet<String> = BTreeSet::new();
+        let mut transactional_django_names: BTreeSet<String> =
+            django::UNAMBIGUOUS_TRANSACTIONAL_FIXTURES
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect();
+        let mut live_server_names: BTreeSet<String> =
+            [django::CONTEXTUAL_TRANSACTIONAL_FIXTURE.to_owned()]
+                .into_iter()
+                .collect();
+        let mut unconditional_transactional_names = transactional_django_names.clone();
+        let mut unconditional_live_server_names = live_server_names.clone();
         for d in &all_defs {
             if d.is_module_scope || d.is_package_scope || (d.is_async && async_fixtures_share_loop)
             {
@@ -24959,6 +24992,36 @@ fn resolve_effective_conftest_module_scope<'a>(
                     && class_names.insert(d.name.clone())
                 {
                     changed = true;
+                }
+                if !d.from_session_plugin {
+                    if d.params
+                        .iter()
+                        .any(|p| transactional_django_names.contains(p))
+                        && transactional_django_names.insert(d.name.clone())
+                    {
+                        changed = true;
+                    }
+                    if d.params.iter().any(|p| live_server_names.contains(p))
+                        && live_server_names.insert(d.name.clone())
+                    {
+                        changed = true;
+                    }
+                    if !d.has_getfixturevalue_targets {
+                        if d.params
+                            .iter()
+                            .any(|p| unconditional_transactional_names.contains(p))
+                            && unconditional_transactional_names.insert(d.name.clone())
+                        {
+                            changed = true;
+                        }
+                        if d.params
+                            .iter()
+                            .any(|p| unconditional_live_server_names.contains(p))
+                            && unconditional_live_server_names.insert(d.name.clone())
+                        {
+                            changed = true;
+                        }
+                    }
                 }
                 if d.params
                     .iter()
@@ -25020,6 +25083,18 @@ fn resolve_effective_conftest_module_scope<'a>(
             || all_defs
                 .iter()
                 .any(|d| d.autouse && class_names.contains(&d.name));
+        let applies_to_all_transactional_django = all_defs.iter().any(|d| {
+            d.autouse
+                && !d.from_session_plugin
+                && !d.has_getfixturevalue_targets
+                && unconditional_transactional_names.contains(&d.name)
+        });
+        let applies_to_all_live_server = all_defs.iter().any(|d| {
+            d.autouse
+                && !d.from_session_plugin
+                && !d.has_getfixturevalue_targets
+                && unconditional_live_server_names.contains(&d.name)
+        });
 
         dir_effective_cache.insert(
             file_dir.to_path_buf(),
@@ -25027,6 +25102,8 @@ fn resolve_effective_conftest_module_scope<'a>(
                 module_names,
                 package_names,
                 class_names,
+                transactional_django_names,
+                live_server_names,
                 known_safe_names,
                 unresolved_imported_names,
                 package_fixture_owners,
@@ -25036,6 +25113,8 @@ fn resolve_effective_conftest_module_scope<'a>(
                 applies_to_all_module,
                 applies_to_all_package,
                 applies_to_all_class,
+                applies_to_all_transactional_django,
+                applies_to_all_live_server,
                 has_unresolved_wildcard_or_plugin,
                 has_pytest_asyncio_plugin,
                 has_anyio_plugin,
@@ -26032,7 +26111,34 @@ fn discover_test_files_inner(
                             || ancestor_conftest_uses_serial_pytestmark(&root_canon, parent_dir, m))
                         && !exclude_markers.is_some_and(|expr| marker_excluded_by_expr(expr, m))
                 }));
-        let has_db = is_py && has_django_db_indicator(&content, project_uses_django);
+        let django_context = project_uses_django || file_mentions_django(&content);
+        let uses_conftest_transactional_django = conftest_scope.is_some_and(|scope| {
+            scope.applies_to_all_transactional_django
+                || (django_context && scope.applies_to_all_live_server)
+                || (is_py
+                    && (requested_fixtures
+                        .iter()
+                        .any(|name| scope.transactional_django_names.contains(name))
+                        || (django_context
+                            && requested_fixtures
+                                .iter()
+                                .any(|name| scope.live_server_names.contains(name)))))
+        });
+        let uses_requested_transactional_django = is_py
+            && requested_fixtures
+                .iter()
+                .any(|name| django::is_transactional_fixture_name(name, django_context));
+        let has_transactional_django_db = is_py
+            && (uses_conftest_transactional_django
+                || uses_requested_transactional_django
+                || django::has_transactional_django_db(
+                    &content,
+                    django_context,
+                    &cfg.python_functions,
+                ));
+        let has_db = is_py
+            && (has_django_db_indicator(&content, project_uses_django)
+                || has_transactional_django_db);
 
         let lane = if has_serial {
             ResourceLane::SerialExternal
@@ -26075,6 +26181,7 @@ fn discover_test_files_inner(
                 estimated_tests,
                 line_count,
                 has_module_fixture,
+                has_transactional_django_db,
                 package_fixture_roots,
                 speculative_custom_file: speculative_custom_files
                     .contains(&normalize_rel_path(rel_path)),
@@ -30453,6 +30560,7 @@ mod tests {
                 is_package_scope: true,
                 is_dynamic_scope: false,
                 has_dynamic_getfixturevalue: true,
+                has_getfixturevalue_targets: false,
                 is_class_scope: false,
                 is_async: false,
                 autouse: true,

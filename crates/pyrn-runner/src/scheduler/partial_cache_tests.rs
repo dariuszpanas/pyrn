@@ -26,6 +26,7 @@ fn queue(partials: u32, failed_first: bool) -> AffinityWorkQueue {
                 estimated_tests: 2,
                 line_count: 10,
                 has_module_fixture: false,
+                has_transactional_django_db: false,
                 package_fixture_roots: Vec::new(),
                 speculative_custom_file: false,
             }

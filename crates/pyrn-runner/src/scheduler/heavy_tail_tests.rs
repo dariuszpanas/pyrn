@@ -8,6 +8,7 @@ fn synthetic_file(path: &str, lane: ResourceLane, estimated_tests: usize) -> Dis
         estimated_tests,
         line_count: 100,
         has_module_fixture: false,
+        has_transactional_django_db: false,
         package_fixture_roots: Vec::new(),
         speculative_custom_file: false,
     }
