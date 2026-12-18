@@ -5304,6 +5304,7 @@ async fn run_worker_loop(
         let mut unit_failures_to_verify: Vec<String> = Vec::new();
         let mut current_test: Option<String> = None;
         let mut unit_finished = false;
+        let mut unit_done_ok = false;
         let mut fault_kind: Option<(&'static str, String)> = None;
         let mut hit_maxfail_locally = false;
         let mut cancelled_by_sibling = false;
@@ -5351,7 +5352,9 @@ async fn run_worker_loop(
                 Ok(Ok(Some(ev))) => match ev {
                     request @ (WorkerEvent::InventoryReady { .. }
                     | WorkerEvent::InventoryNext { .. }) => {
-                        if let WorkerEvent::InventoryReady { item_count, .. } = &request {
+                        if let WorkerEvent::InventoryReady { item_count, .. } = &request
+                            && unit.retry_attempt == 0
+                        {
                             // Each replica sees every item. Replace estimates once with equal
                             // shares of the known total, regardless of who executes each job.
                             let share = item_count / unit.shard_total
@@ -5380,7 +5383,8 @@ async fn run_worker_loop(
                                     1,
                                 );
                             }
-                            dispatch.reject()
+                            let mut q = queue.lock().await;
+                            dispatch.reject(q.inventory.as_mut())
                         };
                         let reply = serde_json::json!({
                             "cmd": "assign_inventory",
@@ -5684,7 +5688,10 @@ async fn run_worker_loop(
                             0
                         };
                         stats.db_template_hits += hit_delta;
-                        progress.on_unit_finished();
+                        if !inventory_session {
+                            progress.on_unit_finished();
+                        }
+                        unit_done_ok = true;
                         unit_finished = true;
                     }
                     WorkerEvent::SessionFinalizationRequired
@@ -5699,6 +5706,11 @@ async fn run_worker_loop(
                         }
                         progress.collected(&unit.unit_id, 0);
                         progress.on_collection_error();
+                        if inventory_session
+                            && let Some(plan) = queue.lock().await.inventory.as_mut()
+                        {
+                            dispatch.release_clean(plan);
+                        }
                         progress.on_unit_finished();
                         unit_finished = true;
                     }
@@ -5770,6 +5782,9 @@ async fn run_worker_loop(
         }
 
         if cancelled_by_sibling {
+            if inventory_session && let Some(plan) = queue.lock().await.inventory.as_mut() {
+                dispatch.release_clean(plan);
+            }
             worker.hard_kill().await;
             worker_alive = false;
             break;
@@ -5933,23 +5948,27 @@ async fn run_worker_loop(
 
             // A crashed session cannot request another batch. Keep its slot
             // available to drain unclaimed jobs even if every peer crashed.
-            let resume_inventory = if inventory_session
-                && blamed.is_some()
-                && !maxfail_reached(&failure_count, maxfail)
-            {
+            let resume_inventory = if inventory_session {
                 let mut q = queue.lock().await;
-                let resume = q
-                    .inventory
-                    .as_mut()
-                    .is_some_and(|plan| dispatch.replace_crashed(plan));
-                if resume {
-                    q.push_front(WorkUnit {
-                        retry_attempt: unit.retry_attempt + 1,
-                        priority: true,
-                        ..unit.clone()
-                    });
+                if blamed.is_some() && !maxfail_reached(&failure_count, maxfail) {
+                    let resume = q
+                        .inventory
+                        .as_mut()
+                        .is_some_and(|plan| dispatch.replace_crashed(plan));
+                    if resume {
+                        q.push_front(WorkUnit {
+                            retry_attempt: unit.retry_attempt + 1,
+                            priority: true,
+                            ..unit.clone()
+                        });
+                    }
+                    resume
+                } else {
+                    if let Some(plan) = q.inventory.as_mut() {
+                        dispatch.release_clean(plan);
+                    }
+                    false
                 }
-                resume
             } else {
                 false
             };
@@ -6026,6 +6045,64 @@ async fn run_worker_loop(
                 BTreeSet::new(),
                 false,
             );
+        } else if inventory_session && unit_done_ok {
+            // If this inventory session flushed Django DB state and additional ordinary/mixed
+            // inventory jobs remain unclaimed, recycle into a fresh clean worker to drain them.
+            let resume_clean = {
+                let mut q = queue.lock().await;
+                let can_resume = !abort_flag.load(Ordering::Acquire)
+                    && !maxfail_reached(&failure_count, maxfail);
+                let resume = if can_resume {
+                    q.inventory
+                        .as_mut()
+                        .is_some_and(|plan| dispatch.finish(plan))
+                } else {
+                    if let Some(plan) = q.inventory.as_mut() {
+                        dispatch.release_clean(plan);
+                    }
+                    false
+                };
+                if resume {
+                    q.push_front(WorkUnit {
+                        retry_attempt: unit.retry_attempt + 1,
+                        priority: true,
+                        has_ordinary_django_db: true,
+                        ..unit.clone()
+                    });
+                }
+                resume
+            };
+            if !resume_clean {
+                progress.on_unit_finished();
+            } else {
+                let Some(fresh_w) = recycle_slot_worker(
+                    worker,
+                    &spawn_spec,
+                    &listener,
+                    &queue,
+                    &results,
+                    &collect_errors,
+                    &warning_store,
+                    &failure_count,
+                    maxfail,
+                    &maxfail_notify,
+                    ndjson,
+                    &ndjson_emitted,
+                    &audit_callback_flag,
+                    trace,
+                    &progress,
+                    stdout_sink.clone(),
+                )
+                .await
+                else {
+                    return (None, stats);
+                };
+                worker = fresh_w;
+                did_work = false;
+                pending_changed_paths.clear();
+                sent_reflect_lines =
+                    boot_reflect_lines_match(&worker, &spawn_spec, reflect_symbol_lines.as_deref());
+            }
         }
 
         // When both `--maxfail` and `--reruns` are active, verify this unit's failing tests

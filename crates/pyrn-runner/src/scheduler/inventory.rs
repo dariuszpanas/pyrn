@@ -17,6 +17,7 @@ pub(crate) struct Inventory {
     ordinary: Vec<bool>,
     replicas: usize,
     started: usize,
+    active_clean_sessions: usize,
     ready: Option<Ready>,
 }
 
@@ -25,6 +26,8 @@ struct Ready {
     digest: String,
     groups: Vec<usize>,
     counts: Vec<usize>,
+    group_transactional: Vec<bool>,
+    group_ordinary: Vec<bool>,
     pending: VecDeque<Job>,
 }
 
@@ -109,6 +112,7 @@ impl Inventory {
             splits,
             replicas: workers.min(capacity),
             started: 0,
+            active_clean_sessions: 0,
             ready: None,
         }
     }
@@ -158,21 +162,79 @@ impl Inventory {
                 digest,
                 groups,
                 counts,
+                group_transactional,
+                group_ordinary,
                 pending: jobs.into_iter().map(|(_, _, job)| job).collect(),
             });
         }
         self.started += 1;
+        self.active_clean_sessions += 1;
         true
     }
 
     /// Reserve a first job for each peer still collecting. Beyond that, jobs
     /// belong to the next available worker, never a predetermined bucket.
-    fn pull(&mut self) -> (Vec<Job>, bool) {
+    /// Once a session has executed a transactional Django DB job, it may only
+    /// pull non-ordinary jobs (pure transactional or non-Django) so ordinary
+    /// tests in later ordinary or mixed jobs never run on flushed state.
+    fn pull(&mut self, session_ran_transactional: bool) -> (Vec<Job>, bool, bool) {
         let ready = self.ready.as_mut().expect("worker announced collection");
-        // The queue is sorted by descending cost. Giving even the first
+        let remaining_peers = self.replicas - self.started;
+        // The queue is sorted by tier then descending cost. Giving even the first
         // two jobs to one worker can serialize most of a skewed suite.
-        let jobs = ready.pending.pop_front().into_iter().collect();
-        (jobs, ready.pending.len() <= self.replicas - self.started)
+        let next_job = if session_ran_transactional {
+            if ready.pending.len() <= remaining_peers {
+                None
+            } else {
+                ready
+                    .pending
+                    .iter()
+                    .position(|&(root, _)| !ready.group_ordinary[root])
+                    .and_then(|pos| ready.pending.remove(pos))
+            }
+        } else {
+            ready.pending.pop_front()
+        };
+        let became_transactional = next_job
+            .as_ref()
+            .is_some_and(|&(root, _)| ready.group_transactional[root]);
+        let now_transactional = session_ran_transactional || became_transactional;
+        let has_more_for_session = ready.pending.len() > remaining_peers
+            && (!now_transactional
+                || ready
+                    .pending
+                    .iter()
+                    .any(|&(root, _)| !ready.group_ordinary[root]));
+        let jobs = next_job.into_iter().collect();
+        (jobs, !has_more_for_session, became_transactional)
+    }
+
+    /// Return `true` when pending ordinary/mixed jobs still need more clean
+    /// (non-flushed) sessions than are currently active or reserved to start.
+    fn needs_clean_replacement(&self) -> bool {
+        let Some(ref ready) = self.ready else {
+            return false;
+        };
+        let mut unclaimed_mixed = 0usize;
+        let mut unclaimed_ordinary = 0usize;
+        for &(root, _) in &ready.pending {
+            if ready.group_ordinary[root] {
+                if ready.group_transactional[root] {
+                    unclaimed_mixed += 1;
+                } else {
+                    unclaimed_ordinary += 1;
+                }
+            }
+        }
+        let needed_clean = if unclaimed_mixed > 0 {
+            unclaimed_mixed
+        } else if unclaimed_ordinary > 0 {
+            1
+        } else {
+            0
+        };
+        let clean_capacity = self.active_clean_sessions + (self.replicas - self.started);
+        needed_clean > clean_capacity && self.started > 0
     }
 
     pub(crate) fn unclaimed(&self) -> usize {
@@ -188,6 +250,8 @@ pub(crate) struct InventorySession {
     digest: Option<String>,
     awaiting_ack: bool,
     finished: bool,
+    ran_transactional: bool,
+    counted_clean: bool,
 }
 
 impl InventorySession {
@@ -213,18 +277,26 @@ impl InventorySession {
                     return None;
                 }
                 self.digest = Some(inventory_digest);
+                self.counted_clean = true;
             }
             WorkerEvent::InventoryNext { unit_id }
                 if unit_id == expected_id && self.digest.is_some() => {}
             _ => return None,
         }
-        let (jobs, last) = plan.pull();
+        let (jobs, last, became_transactional) = plan.pull(self.ran_transactional);
+        if became_transactional {
+            self.ran_transactional = true;
+            self.release_clean(plan);
+        }
         self.awaiting_ack = true;
         self.finished = last;
         Some((jobs, last))
     }
 
-    pub(crate) fn reject(&mut self) -> (Vec<Job>, bool) {
+    pub(crate) fn reject(&mut self, plan: Option<&mut Inventory>) -> (Vec<Job>, bool) {
+        if let Some(plan) = plan {
+            self.release_clean(plan);
+        }
         self.digest = None;
         self.awaiting_ack = true;
         self.finished = true;
@@ -239,13 +311,33 @@ impl InventorySession {
         true
     }
 
+    pub(crate) fn release_clean(&mut self, plan: &mut Inventory) {
+        if self.counted_clean {
+            self.counted_clean = false;
+            plan.active_clean_sessions = plan.active_clean_sessions.saturating_sub(1);
+        }
+    }
+
+    /// Complete a healthy inventory session and return `true` if the worker
+    /// should recycle into a fresh session to drain remaining ordinary/mixed
+    /// jobs that could not run on a flushed worker.
+    pub(crate) fn finish(&mut self, plan: &mut Inventory) -> bool {
+        self.release_clean(plan);
+        if self.digest.is_none() || self.awaiting_ack || !plan.needs_clean_replacement() {
+            return false;
+        }
+        plan.started -= 1;
+        true
+    }
+
     /// A replacement repeats collection and checks the same digest, but
     /// can only claim pending jobs. Already assigned items recover by ID.
-    pub(crate) fn replace_crashed(&self, plan: &mut Inventory) -> bool {
+    pub(crate) fn replace_crashed(&mut self, plan: &mut Inventory) -> bool {
+        self.release_clean(plan);
+        let need_clean = plan.needs_clean_replacement();
         if self.digest.is_none()
             || self.awaiting_ack
-            || self.finished
-            || plan.unclaimed() <= plan.replicas - plan.started
+            || (!need_clean && (self.finished || plan.unclaimed() <= plan.replicas - plan.started))
         {
             return false;
         }
@@ -272,6 +364,7 @@ mod tests {
             ordinary: vec![false; 5],
             replicas: 2,
             started: 0,
+            active_clean_sessions: 0,
             ready: None,
         }
     }
@@ -349,12 +442,14 @@ mod tests {
             ordinary: vec![false; groups.len()],
             replicas: 12,
             started: 0,
+            active_clean_sessions: 0,
             ready: None,
         };
         plan.costs[..4].copy_from_slice(&[31_000., 17_000., 17_000., 12_000.]);
         for i in 0..4 {
             assert!(plan.accept("a".into(), groups.clone(), vec![1; groups.len()]));
-            assert_eq!(plan.pull(), (vec![(i, 0)], false));
+            let (jobs, last, _) = plan.pull(false);
+            assert_eq!((jobs, last), (vec![(i, 0)], false));
         }
         assert_eq!(plan.unclaimed(), groups.len() - 4);
     }
@@ -364,7 +459,8 @@ mod tests {
         let mut plan = example();
         for expected in [vec![(0, 0)], vec![]] {
             assert!(plan.accept("a".into(), vec![0; 5], vec![1, 0, 0, 0, 0]));
-            assert_eq!(plan.pull(), (expected, true));
+            let (jobs, last, _) = plan.pull(false);
+            assert_eq!((jobs, last), (expected, true));
         }
     }
 
@@ -451,10 +547,93 @@ mod tests {
         assert!(plan.accept("d".into(), vec![0, 1, 2, 3, 4], vec![1, 1, 1, 1, 1]));
         let mut pulled = Vec::new();
         while plan.unclaimed() > 0 {
-            let (jobs, _) = plan.pull();
+            let (jobs, _, _) = plan.pull(false);
             pulled.extend(jobs.into_iter().map(|(root, _)| root));
         }
         // Pure ordinary LPT (2, 1) -> mixed (4) -> pure transactional LPT (0, 3).
         assert_eq!(pulled, vec![2, 1, 4, 0, 3]);
+    }
+
+    #[test]
+    fn dirty_inventory_session_skips_mixed_jobs_drains_pure_tx_and_requests_clean_replacement() {
+        let make = |name: &str, tx: bool, ord: bool| DiscoveredFile {
+            rel_path: name.to_owned(),
+            abs_path: std::path::PathBuf::from(name),
+            lane: ResourceLane::SqliteDjango,
+            estimated_tests: 5,
+            line_count: 20,
+            has_module_fixture: false,
+            has_transactional_django_db: tx,
+            has_ordinary_django_db: ord,
+            package_fixture_roots: Vec::new(),
+            speculative_custom_file: false,
+        };
+        // 2 replicas, 3 mixed files (0, 1, 2) + 1 pure transactional file (3).
+        let files = vec![
+            make("tests/test_mixed_0.py", true, true),
+            make("tests/test_mixed_1.py", true, true),
+            make("tests/test_mixed_2.py", true, true),
+            make("tests/test_pure_tx.py", true, false),
+        ];
+        let paths: Vec<String> = files.iter().map(|f| f.rel_path.clone()).collect();
+        let groups = WorkerGroups::new();
+        let mut plan = Inventory::plan(&files, &groups, &paths, 2, |f, _| {
+            let cost = match f.rel_path.as_str() {
+                "tests/test_mixed_0.py" => 300.0,
+                "tests/test_mixed_1.py" => 200.0,
+                "tests/test_mixed_2.py" => 100.0,
+                _ => 500.0,
+            };
+            (cost, 1)
+        });
+        let ready_ev = || WorkerEvent::InventoryReady {
+            unit_id: "u".into(),
+            inventory_digest: "d".into(),
+            item_count: 8,
+            file_groups: vec![0, 1, 2, 3],
+            file_counts: vec![1, 1, 1, 1],
+        };
+        let next_ev = || WorkerEvent::InventoryNext {
+            unit_id: "u".into(),
+        };
+
+        let mut w0 = InventorySession::default();
+        let mut w1 = InventorySession::default();
+        // Clean w0 pulls mixed_0; pure_tx is still eligible for dirty w0 so final=false.
+        assert_eq!(
+            w0.assign(&mut plan, "u", ready_ev()),
+            Some((vec![(0, 0)], false))
+        );
+        assert!(w0.acknowledge(Some("d".into())));
+        // Clean w1 pulls mixed_1; pure_tx is still eligible so final=false.
+        assert_eq!(
+            w1.assign(&mut plan, "u", ready_ev()),
+            Some((vec![(1, 0)], false))
+        );
+        assert!(w1.acknowledge(Some("d".into())));
+        // Dirty w0 asks for next job: MUST skip mixed_2 (needs clean) and pull pure_tx (3)!
+        assert_eq!(
+            w0.assign(&mut plan, "u", next_ev()),
+            Some((vec![(3, 0)], true))
+        );
+        assert!(w0.acknowledge(Some("d".into())));
+        // Dirty w1 asks for next job: only mixed_2 remains, so w1 gets empty final assignment!
+        assert_eq!(w1.assign(&mut plan, "u", next_ev()), Some((vec![], true)));
+        assert!(w1.acknowledge(Some("d".into())));
+        assert_eq!(plan.unclaimed(), 1);
+
+        // When w0 finishes, plan requests one clean replacement (and w1 sees it already covered).
+        assert!(w0.finish(&mut plan));
+        assert!(!w1.finish(&mut plan));
+
+        // Recycled fresh session drains mixed_2 cleanly.
+        let mut w0_fresh = InventorySession::default();
+        assert_eq!(
+            w0_fresh.assign(&mut plan, "u", ready_ev()),
+            Some((vec![(2, 0)], true))
+        );
+        assert!(w0_fresh.acknowledge(Some("d".into())));
+        assert!(!w0_fresh.finish(&mut plan));
+        assert_eq!(plan.unclaimed(), 0);
     }
 }

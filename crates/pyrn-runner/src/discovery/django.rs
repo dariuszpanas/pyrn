@@ -2736,4 +2736,115 @@ mod tests {
             "class-level override of an intermediate conftest transactional dependency must retain has_ordinary_django_db"
         );
     }
+
+    #[test]
+    fn discovery_propagates_pytest_plugins_transactional_and_autouse_fixtures() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests/plug_explicit")).unwrap();
+        fs::create_dir_all(root.join("tests/plug_auto")).unwrap();
+        fs::create_dir_all(root.join("tests/plug_cond_auto")).unwrap();
+        fs::write(
+            root.join("pytest.ini"),
+            "[pytest]\nDJANGO_SETTINGS_MODULE = app.settings\ntestpaths = tests\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("plugin_tx_explicit.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture\n",
+                "def tx_data(transactional_db):\n",
+                "    return transactional_db\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("plugin_tx_auto.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture(autouse=True)\n",
+                "def auto_plugin_tx(transactional_db):\n",
+                "    return transactional_db\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("plugin_tx_cond_auto.py"),
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture(autouse=True)\n",
+                "def cond_plugin_tx(request):\n",
+                "    if request.node.get_closest_marker('use_tx'):\n",
+                "        request.getfixturevalue('transactional_db')\n",
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("tests/plug_explicit/conftest.py"),
+            "pytest_plugins = ['plugin_tx_explicit']\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/plug_explicit/test_uses_plugin_tx.py"),
+            "def test_a(tx_data):\n    assert tx_data is not None\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/plug_explicit/test_ordinary_with_plugin.py"),
+            "import pytest\n@pytest.mark.django_db\ndef test_ord():\n    assert True\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("tests/plug_auto/conftest.py"),
+            "pytest_plugins = ['plugin_tx_auto']\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/plug_auto/test_auto_from_plugin.py"),
+            "def test_a():\n    assert True\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("tests/plug_cond_auto/conftest.py"),
+            "pytest_plugins = ['plugin_tx_cond_auto']\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/plug_cond_auto/test_cond_from_plugin.py"),
+            "import pytest\n@pytest.mark.use_tx\ndef test_a():\n    assert True\n",
+        )
+        .unwrap();
+
+        let files = discover_test_files(root, &[], None, &PyrnConfig::default()).expect("discover");
+        let by_path = |rel: &str| {
+            files
+                .iter()
+                .find(|f| f.rel_path == rel)
+                .unwrap_or_else(|| panic!("missing {rel}"))
+        };
+
+        let explicit_tx = by_path("tests/plug_explicit/test_uses_plugin_tx.py");
+        assert_eq!(explicit_tx.lane, ResourceLane::SqliteDjango);
+        assert!(explicit_tx.has_transactional_django_db);
+        assert!(!explicit_tx.has_ordinary_django_db);
+
+        let ordinary_with_plug = by_path("tests/plug_explicit/test_ordinary_with_plugin.py");
+        assert_eq!(ordinary_with_plug.lane, ResourceLane::SqliteDjango);
+        assert!(!ordinary_with_plug.has_transactional_django_db);
+        assert!(ordinary_with_plug.has_ordinary_django_db);
+
+        let auto_plug = by_path("tests/plug_auto/test_auto_from_plugin.py");
+        assert_eq!(auto_plug.lane, ResourceLane::SqliteDjango);
+        assert!(auto_plug.has_transactional_django_db);
+        assert!(!auto_plug.has_ordinary_django_db);
+
+        let cond_auto_plug = by_path("tests/plug_cond_auto/test_cond_from_plugin.py");
+        assert_eq!(cond_auto_plug.lane, ResourceLane::SqliteDjango);
+        assert!(cond_auto_plug.has_transactional_django_db);
+        assert!(cond_auto_plug.has_ordinary_django_db);
+    }
 }

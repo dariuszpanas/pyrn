@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use pyrn_runner::protocol::CollectionScope;
 use pyrn_runner::{
     DaemonResponse, DaemonServeConfig, ExecVerdict, RunConfig, SlotRole, TimingHistory,
     daemon_status, daemon_stop, execute_cold_run, execute_via_daemon, serve_daemon,
@@ -554,6 +555,111 @@ async fn warm_daemon_recycles_transactional_worker_before_subsequent_ordinary_dj
     assert_eq!(
         entries[4][0], entries[5][0],
         "pure transactional run after mixed run reuses warm worker without recycling"
+    );
+}
+
+#[tokio::test]
+async fn per_worker_inventory_recycles_flushed_worker_before_subsequent_mixed_django_jobs() {
+    let Some(python) = find_pytest_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    let state_dir = tmp.path().join("db_state");
+    let log_path = tmp.path().join("per_worker_log.txt");
+    write_simulated_django_repo(&repo, &state_dir, Some(&log_path));
+
+    // Append a cross-item `pytest_collection_finish` hook so discovery selects
+    // `CollectionScope::PerWorker` (full inventory sharding across workers).
+    let conftest_path = repo.join("tests/conftest.py");
+    let mut conftest = fs::read_to_string(&conftest_path).expect("read conftest");
+    conftest.push_str(concat!(
+        "\ndef pytest_collection_finish(session):\n",
+        "    session.config._seen_items = len(session.items)\n",
+    ));
+    fs::write(&conftest_path, conftest).expect("update conftest");
+
+    // 1 pure ordinary + 3 mixed files (> 2 workers!) + 2 pure transactional files.
+    write_rel(
+        &repo,
+        "tests/test_ord_0.py",
+        "import pytest\n\n@pytest.mark.django_db\ndef test_ord_only():\n    assert True\n",
+    );
+    for i in 0..3 {
+        write_rel(
+            &repo,
+            &format!("tests/test_mixed_{i}.py"),
+            &format!(
+                concat!(
+                    "import pytest\n\n",
+                    "@pytest.mark.django_db(transaction=True)\n",
+                    "def test_mixed_tx_{i}():\n",
+                    "    assert True\n\n",
+                    "@pytest.mark.django_db\n",
+                    "def test_mixed_ord_{i}():\n",
+                    "    assert True\n",
+                ),
+                i = i,
+            ),
+        );
+    }
+    for i in 0..2 {
+        write_rel(
+            &repo,
+            &format!("tests/test_pure_tx_{i}.py"),
+            &format!(
+                "import pytest\n\n@pytest.mark.django_db(transaction=True)\ndef test_pure_tx_{i}():\n    assert True\n",
+                i = i
+            ),
+        );
+    }
+
+    // Run on 2 workers (activates `Inventory` with 2 replicas for 3 mixed files -> must recycle!).
+    let cfg_2w = RunConfig {
+        project_root: repo.clone(),
+        python_exe: python.clone(),
+        workers: Some(2),
+        role: SlotRole::Agent,
+        cache_dir: Some(cache.clone()),
+        test_timeout_secs: 30,
+        env_overrides: BTreeMap::from([("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into())]),
+        ..RunConfig::default()
+    };
+    let rep = execute_cold_run(&cfg_2w).await.expect("PerWorker 2w run");
+    assert_eq!(
+        rep.schedule_diagnostics
+            .as_ref()
+            .expect("schedule_diagnostics")
+            .collection_hook_scope,
+        CollectionScope::PerWorker,
+        "expected test fixture to exercise CollectionScope::PerWorker inventory path"
+    );
+    assert_eq!(
+        rep.exit_code, 0,
+        "PerWorker mixed-file run failed: {:?}",
+        rep.results
+    );
+    assert_eq!(rep.verdict, ExecVerdict::Pass);
+    assert_eq!(rep.passed, 9);
+
+    // Every mixed file's ordinary test must run on a distinct clean PID (3 mixed files => >=3 PIDs
+    // across 2 workers, proving a flushed worker recycled before running the 3rd mixed file!).
+    let entries: Vec<Vec<String>> = fs::read_to_string(&log_path)
+        .expect("read per_worker log")
+        .lines()
+        .map(|l| l.split('|').map(str::to_owned).collect())
+        .collect();
+    assert_eq!(entries.len(), 9, "unexpected per_worker log: {entries:?}");
+    let mixed_ord_pids: std::collections::BTreeSet<&str> = entries
+        .iter()
+        .filter(|e| e[1] == "ord" && e[2].contains("test_mixed_"))
+        .map(|e| e[0].as_str())
+        .collect();
+    assert_eq!(
+        mixed_ord_pids.len(),
+        3,
+        "each mixed file must execute on a fresh clean PID when mixed files outnumber workers: {entries:?}"
     );
 }
 

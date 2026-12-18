@@ -24982,10 +24982,28 @@ fn resolve_effective_conftest_module_scope<'a>(
                 .collect();
         let mut unconditional_transactional_names = transactional_django_names.clone();
         let mut unconditional_live_server_names = live_server_names.clone();
-        let mut non_plugin_def_counts: HashMap<&str, usize> = HashMap::new();
+        // Exclude only `pytest-django`'s own synthetic/internal built-in plugin fixtures so
+        // `live_server` remains Django-context-gated and `_django_db_helper` / `_django_db_marker`
+        // never poison ordinary Django tests, while user `pytest_plugins` / `-p` fixtures
+        // propagate transactional dependencies and `autouse` cleanly.
+        let is_builtin_pytest_django_plugin_fixture = |d: &ConftestFixtureDef| -> bool {
+            d.from_session_plugin
+                && matches!(
+                    d.name.as_str(),
+                    "transactional_db"
+                        | "django_db_reset_sequences"
+                        | "live_server"
+                        | "_django_db_helper"
+                        | "_django_db_marker"
+                        | "_django_setup_unittest"
+                        | "db"
+                        | "django_db_serialized_rollback"
+                )
+        };
+        let mut tx_def_counts: HashMap<&str, usize> = HashMap::new();
         for d in &all_defs {
-            if !d.from_session_plugin {
-                *non_plugin_def_counts.entry(d.name.as_str()).or_default() += 1;
+            if !is_builtin_pytest_django_plugin_fixture(d) {
+                *tx_def_counts.entry(d.name.as_str()).or_default() += 1;
             }
         }
         for d in &all_defs {
@@ -25021,7 +25039,7 @@ fn resolve_effective_conftest_module_scope<'a>(
                 {
                     changed = true;
                 }
-                if !d.from_session_plugin {
+                if !is_builtin_pytest_django_plugin_fixture(d) {
                     if d.params
                         .iter()
                         .any(|p| transactional_django_names.contains(p))
@@ -25035,7 +25053,7 @@ fn resolve_effective_conftest_module_scope<'a>(
                         changed = true;
                     }
                     if !d.has_getfixturevalue_targets
-                        && non_plugin_def_counts.get(d.name.as_str()).copied() == Some(1)
+                        && tx_def_counts.get(d.name.as_str()).copied() == Some(1)
                     {
                         if d.params
                             .iter()
@@ -25116,22 +25134,28 @@ fn resolve_effective_conftest_module_scope<'a>(
         let autouse_transactional_django_names: BTreeSet<String> = all_defs
             .iter()
             .filter(|d| {
-                d.autouse && !d.from_session_plugin && transactional_django_names.contains(&d.name)
+                d.autouse
+                    && !is_builtin_pytest_django_plugin_fixture(d)
+                    && transactional_django_names.contains(&d.name)
             })
             .map(|d| d.name.clone())
             .collect();
         let autouse_live_server_names: BTreeSet<String> = all_defs
             .iter()
-            .filter(|d| d.autouse && !d.from_session_plugin && live_server_names.contains(&d.name))
+            .filter(|d| {
+                d.autouse
+                    && !is_builtin_pytest_django_plugin_fixture(d)
+                    && live_server_names.contains(&d.name)
+            })
             .map(|d| d.name.clone())
             .collect();
         let unconditional_autouse_transactional_names: BTreeSet<String> = all_defs
             .iter()
             .filter(|d| {
                 d.autouse_is_proven
-                    && !d.from_session_plugin
+                    && !is_builtin_pytest_django_plugin_fixture(d)
                     && !d.has_getfixturevalue_targets
-                    && non_plugin_def_counts.get(d.name.as_str()).copied() == Some(1)
+                    && tx_def_counts.get(d.name.as_str()).copied() == Some(1)
                     && unconditional_transactional_names.contains(&d.name)
             })
             .map(|d| d.name.clone())
@@ -25140,9 +25164,9 @@ fn resolve_effective_conftest_module_scope<'a>(
             .iter()
             .filter(|d| {
                 d.autouse_is_proven
-                    && !d.from_session_plugin
+                    && !is_builtin_pytest_django_plugin_fixture(d)
                     && !d.has_getfixturevalue_targets
-                    && non_plugin_def_counts.get(d.name.as_str()).copied() == Some(1)
+                    && tx_def_counts.get(d.name.as_str()).copied() == Some(1)
                     && unconditional_live_server_names.contains(&d.name)
             })
             .map(|d| d.name.clone())
