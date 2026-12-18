@@ -26112,30 +26112,27 @@ fn discover_test_files_inner(
                         && !exclude_markers.is_some_and(|expr| marker_excluded_by_expr(expr, m))
                 }));
         let django_context = project_uses_django || file_mentions_django(&content);
-        let uses_conftest_transactional_django = conftest_scope.is_some_and(|scope| {
+        let conftest_applies_to_all_tx = conftest_scope.is_some_and(|scope| {
             scope.applies_to_all_transactional_django
                 || (django_context && scope.applies_to_all_live_server)
-                || (is_py
-                    && (requested_fixtures
-                        .iter()
-                        .any(|name| scope.transactional_django_names.contains(name))
-                        || (django_context
-                            && requested_fixtures
-                                .iter()
-                                .any(|name| scope.live_server_names.contains(name)))))
         });
-        let uses_requested_transactional_django = is_py
-            && requested_fixtures
-                .iter()
-                .any(|name| django::is_transactional_fixture_name(name, django_context));
         let has_transactional_django_db = is_py
-            && (uses_conftest_transactional_django
-                || uses_requested_transactional_django
-                || django::has_transactional_django_db(
+            && (conftest_applies_to_all_tx || {
+                let mut conftest_tx_names = BTreeSet::new();
+                if let Some(scope) = conftest_scope {
+                    conftest_tx_names.extend(scope.transactional_django_names.iter().cloned());
+                    if django_context {
+                        conftest_tx_names.extend(scope.live_server_names.iter().cloned());
+                    }
+                }
+                django::has_transactional_django_db_with_context(
                     &content,
                     django_context,
                     &cfg.python_functions,
-                ));
+                    &effective.usefixtures,
+                    &conftest_tx_names,
+                )
+            });
         let has_db = is_py
             && (has_django_db_indicator(&content, project_uses_django)
                 || has_transactional_django_db);
