@@ -321,7 +321,10 @@ def _without_migration_call_monitoring() -> Any:
     Yields a mutable ``[allow_template_snapshot]`` flag. When full ``CALL`` monitoring stays
     active to observe third-party metadata probes (``os.path.exists`` / ``os.stat``), the flag
     flips to ``False`` if any taint is recorded during the migration so a subsequent run cannot
-    bypass that taint through a cached SQLite template clone.
+    bypass that taint through a cached SQLite template clone. When an active tracer suspends
+    ``CALL`` monitoring during a migration, those metadata probes are not observed, so template
+    snapshot publication is suppressed (``[False]``). Untraced runs and ``StopSeedTrace`` runs
+    where ``_ACTIVE_TRACER is None`` continue to publish and clone SQLite templates (``[True]``).
     """
     active = _TRACE._ACTIVE_TRACER
     needs_full = getattr(active, "has_cacheable_migration_capture", None)
@@ -334,30 +337,14 @@ def _without_migration_call_monitoring() -> Any:
             if getattr(active, "_taint_events", 0) > before:
                 state[0] = False
         return
-    was_full_mode = getattr(active, "_monitoring_mode", "off") == "full"
-    session_blocked_fn = getattr(active, "is_session_cache_blocked", None)
-    session_blocked = bool(callable(session_blocked_fn) and session_blocked_fn())
-    tainted_capture_fn = getattr(active, "has_tainted_capture", None)
-    tainted_capture = bool(callable(tainted_capture_fn) and tainted_capture_fn())
-    before = getattr(active, "_taint_events", 0)
     suspend = getattr(active, "suspend_call_monitoring", None)
     resume = getattr(active, "resume_call_monitoring", None)
     if callable(suspend):
         suspend()
-    # In a non-cache-blocked mixed session, do not publish an unverified SQLite template from
-    # an already-tainted or mid-item-suspended capture that a clean sibling test could later clone.
-    suppress_snapshot = not session_blocked and (
-        getattr(active, "_item_suspended", False) or (was_full_mode and tainted_capture)
-    )
-    state = [not suppress_snapshot]
+    state = [active is None]
     try:
         yield state
     finally:
-        # Even when CAS is blocked for this session, an audit/env taint recorded during
-        # migration (e.g. reading an external file not fingerprinted by `_sqlite_template_key`)
-        # must still suppress SQLite template publication so later runs never clone stale rows.
-        if getattr(active, "_taint_events", 0) > before:
-            state[0] = False
         if callable(resume):
             resume()
 

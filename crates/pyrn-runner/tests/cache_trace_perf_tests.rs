@@ -2489,7 +2489,9 @@ try:
     assert mig_state == [False], mig_state
     tracer.end_test("passed")
 
-    # Case 2: Every session-level cache-block signal suspends CALL AND preserves allow_snapshot=True.
+    # Case 2: Every session-level cache-block signal with an active tracer still installed
+    # (e.g. explicit `--trace --cache`) suspends CALL AND suppresses SQLite template publication
+    # (`allow_snapshot=False`) because third-party metadata probes cannot be observed.
     for blocker in (
         "unverified_audit",
         "no_audit_hook",
@@ -2511,12 +2513,6 @@ try:
                 assert peek_call_cb(slot) is None, blocker
                 ext_mig_dep.spin(10)
                 assert counts["call"] == 0, blocker
-            assert mig_state == [True], (blocker, mig_state)
-            # If the migration itself records a taint event while tracing stays active,
-            # suppress the SQLite template snapshot so un-fingerprinted inputs cannot go stale.
-            with pyrn_worker._without_migration_call_monitoring() as mig_state:
-                assert peek_call_cb(slot) is None, blocker
-                tracer._taint_events += 1
             assert mig_state == [False], (blocker, mig_state)
         finally:
             trace_mod._UNVERIFIED_AUDIT_CALLBACK = orig_unverified
@@ -2567,6 +2563,13 @@ try:
     tracer.end_test("passed")
 finally:
     tracer.uninstall()
+
+# Case 1b: After `StopSeedTrace` (`tracer.uninstall()`), `_ACTIVE_TRACER is None` ->
+# CALL is off and SQLite template snapshots remain enabled (`allow_snapshot=True`).
+assert trace_mod._ACTIVE_TRACER is None
+with pyrn_worker._without_migration_call_monitoring() as mig_state:
+    assert mig_state == [True], mig_state
+assert mig_state == [True], mig_state
 "#;
     let output = Command::new(&python)
         .current_dir(crate_dir.join("python"))
@@ -2738,8 +2741,8 @@ def test_seeded_{idx}():
     );
 
     // 2. Explicit `--trace` on the same cache-blocked session keeps tracing active, yet
-    //    `has_cacheable_migration_capture()` MUST still suspend CALL during migrations AND keep
-    //    publishing/cloning SQLite templates when the migration records no taint events.
+    //    `has_cacheable_migration_capture()` MUST still suspend CALL during migrations AND
+    //    suppress SQLite template publication so unobserved metadata probes never go stale.
     let explicit_cache = tmp.path().join("cache_tr");
     tia_opts.run.cache_dir = Some(explicit_cache.clone());
     tia_opts.run.trace = true;
@@ -2765,9 +2768,9 @@ def test_seeded_{idx}():
         traced_2.report.results
     );
     assert_eq!(traced_2.report.traces.len(), 4);
-    assert!(
-        traced_2.report.db_template_hits >= 2,
-        "cache-blocked explicit --trace run must still publish & reuse SQLite templates: {:?}",
+    assert_eq!(
+        traced_2.report.db_template_hits, 0,
+        "cache-blocked explicit --trace run must suppress SQLite template publication while CALL is suspended: {:?}",
         traced_2.report
     );
 
@@ -3507,6 +3510,186 @@ def test_external_seed_rows():
     assert_eq!(
         run3.report.failed, 1,
         "changing external file read by RunPython migration must cause test failure: {:?}",
+        run3.report.results
+    );
+}
+
+#[tokio::test]
+async fn cache_blocked_explicit_trace_migration_metadata_probe_suppresses_stale_sqlite_template() {
+    let Some(python) = django_python_312() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    // Place the helper under `<repo>/.venv/site-packages` (benign external prefix) so importing
+    // it emits zero audit taint; `os.path.exists()` produces NO audit event while CALL is off.
+    let third_party = repo.join(".venv").join("site-packages");
+    let flag_path = tmp.path().join("blocked_probe_flag.txt");
+
+    write_rel(
+        &third_party,
+        "blocked_probe_pkg.py",
+        &format!(
+            r#"import os
+
+FLAG_PATH = {flag:?}
+
+def choose_title():
+    if os.path.exists(FLAG_PATH):
+        return f"flag-present-{{os.stat(FLAG_PATH).st_size}}"
+    return "flag-absent"
+"#,
+            flag = flag_path.to_string_lossy()
+        ),
+    );
+    write_rel(
+        &repo,
+        "pytest.ini",
+        "[pytest]\nDJANGO_SETTINGS_MODULE = settings\n",
+    );
+    write_rel(
+        &repo,
+        "settings.py",
+        r#"SECRET_KEY = "test-secret-key"
+USE_TZ = True
+INSTALLED_APPS = ["shop"]
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": ":memory:",
+    }
+}
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+"#,
+    );
+    write_rel(&repo, "shop/__init__.py", "");
+    write_rel(
+        &repo,
+        "shop/models.py",
+        r#"from django.db import models
+
+class Item(models.Model):
+    title = models.CharField(max_length=128)
+
+    class Meta:
+        app_label = "shop"
+"#,
+    );
+    write_rel(&repo, "shop/migrations/__init__.py", "");
+    write_rel(
+        &repo,
+        "shop/migrations/0001_initial.py",
+        r#"import sys
+from django.db import migrations, models
+import blocked_probe_pkg
+
+def _peek_cb(slot, event):
+    prev = sys.monitoring.register_callback(slot, event, None)
+    if prev is not None:
+        sys.monitoring.register_callback(slot, event, prev)
+    return prev
+
+def _run_probe_seed(apps, schema_editor):
+    slots = [i for i in range(6) if sys.monitoring.get_tool(i) == "pyrn-worker-tia"]
+    assert slots, "explicit --trace must keep tracer installed"
+    slot = slots[0]
+    assert _peek_cb(slot, sys.monitoring.events.CALL) is None, (
+        "cache-blocked session must still suspend CALL during migration"
+    )
+    title = blocked_probe_pkg.choose_title()
+    with schema_editor.connection.cursor() as cur:
+        cur.execute("INSERT INTO shop_item (title) VALUES (%s)", [title])
+
+class Migration(migrations.Migration):
+    initial = True
+    dependencies = []
+    operations = [
+        migrations.CreateModel(
+            name="Item",
+            fields=[
+                ("id", models.BigAutoField(auto_created=True, primary_key=True, serialize=False)),
+                ("title", models.CharField(max_length=128)),
+            ],
+        ),
+        migrations.RunPython(_run_probe_seed),
+    ]
+"#,
+    );
+    write_rel(
+        &repo,
+        "conftest.py",
+        "import sys\nsys.addaudithook(lambda event, args: None)\n",
+    );
+    write_rel(
+        &repo,
+        "tests/test_meta_probe.py",
+        r#"import pytest
+from shop.models import Item
+
+@pytest.mark.django_db
+def test_metadata_probe_seed_rows():
+    titles = list(Item.objects.values_list("title", flat=True))
+    assert titles == ["flag-absent"], titles
+"#,
+    );
+
+    let opts = UnifiedRunOptions {
+        run: RunConfig {
+            project_root: repo.clone(),
+            python_exe: python,
+            cache_dir: Some(tmp.path().join("cache_mp")),
+            workers: Some(1),
+            sqlite_template: true,
+            trace: true,
+            env_overrides: [(
+                "PYTHONPATH".into(),
+                third_party.to_string_lossy().into_owned(),
+            )]
+            .into(),
+            ..RunConfig::default()
+        },
+        cache: true,
+        ..UnifiedRunOptions::default()
+    };
+
+    // Run 1: explicit `--trace --cache` on a cache-blocked session suspends CALL during the
+    // migration (so the third-party `os.path.exists()` probe emits zero audit taint) AND MUST
+    // suppress SQLite template publication so later runs cannot clone stale rows.
+    let run1 = execute_unified_run(&opts).await.expect("run 1");
+    assert_eq!(run1.report.exit_code, 0, "{:?}", run1.report.results);
+    assert!(run1.report.unverified_audit_callback);
+    assert_eq!(run1.cache_seeded, 0);
+    let tr1 = run1
+        .report
+        .traces
+        .iter()
+        .find(|t| t.nodeid == "tests/test_meta_probe.py::test_metadata_probe_seed_rows")
+        .expect("trace for test_metadata_probe_seed_rows");
+    assert!(
+        !tr1.taint_reasons
+            .iter()
+            .any(|r| r == "dynamic:external_file_read"),
+        "expected third-party os.path.exists() probe to emit no audit taint with CALL off: {tr1:?}"
+    );
+
+    // Run 2 (flag still absent): must NOT hit a SQLite template from Run 1.
+    let run2 = execute_unified_run(&opts).await.expect("run 2");
+    assert_eq!(run2.report.exit_code, 0, "{:?}", run2.report.results);
+    assert_eq!(
+        run2.report.db_template_hits, 0,
+        "suspended CALL migration under active tracer must not publish a SQLite template: {:?}",
+        run2.report
+    );
+
+    // Run 3 (external flag appears): migration must re-run and fail instead of falsely passing
+    // on stale rows cloned from a cached SQLite template.
+    fs::write(&flag_path, "flag-on").expect("create external flag");
+    let run3 = execute_unified_run(&opts).await.expect("run 3");
+    assert_eq!(run3.report.db_template_hits, 0, "{:?}", run3.report);
+    assert_eq!(run3.report.tests_cached, 0, "{:?}", run3.report.results);
+    assert_eq!(
+        run3.report.failed, 1,
+        "creating external flag probed by RunPython migration must cause test failure: {:?}",
         run3.report.results
     );
 }
