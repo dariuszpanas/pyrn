@@ -44,9 +44,9 @@ pub struct DiscoveredFile {
     pub line_count: usize,
     pub has_module_fixture: bool,
     /// True when this file uses transactional Django DB semantics
-    /// (`@pytest.mark.django_db(transaction=True|reset_sequences=True|serialized_rollback=True)`,
-    /// `transactional_db`, `django_db_reset_sequences`, `django_db_serialized_rollback`,
-    /// `live_server`, `TransactionTestCase`, `APITransactionTestCase`, `LiveServerTestCase`, etc.)
+    /// (`@pytest.mark.django_db(transaction=True|reset_sequences=True)`,
+    /// `transactional_db`, `django_db_reset_sequences`, `live_server`,
+    /// `TransactionTestCase`, `APITransactionTestCase`, `LiveServerTestCase`, etc.)
     /// and must be scheduled after ordinary `django_db` units for `pytest-django` parity.
     pub has_transactional_django_db: bool,
     /// Enclosing pytest `Package` directories (`<dir>/__init__.py`) whose `scope="package"`

@@ -5,11 +5,8 @@ use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Decorator, Expr, ExprCall, Number, Parameters, Stmt};
 use std::collections::{HashMap, HashSet};
 
-pub(super) const UNAMBIGUOUS_TRANSACTIONAL_FIXTURES: &[&str] = &[
-    "transactional_db",
-    "django_db_reset_sequences",
-    "django_db_serialized_rollback",
-];
+pub(super) const UNAMBIGUOUS_TRANSACTIONAL_FIXTURES: &[&str] =
+    &["transactional_db", "django_db_reset_sequences"];
 
 pub(super) const CONTEXTUAL_TRANSACTIONAL_FIXTURE: &str = "live_server";
 
@@ -35,11 +32,11 @@ fn might_have_transactional_django_db(content: &str, django_context: bool) -> bo
 }
 
 /// Statically detect whether a Python test file uses transactional Django DB semantics:
-/// - `@pytest.mark.django_db(...)` / `pytestmark = ...` with `transaction=True`,
-///   `reset_sequences=True`, or `serialized_rollback=True` (keyword or positional),
+/// - `@pytest.mark.django_db(...)` / `pytestmark = ...` with `transaction=True` or
+///   `reset_sequences=True` (keyword or positional),
 /// - fixture parameters, `@pytest.mark.usefixtures(...)`, or `request.getfixturevalue(...)`
-///   requesting `transactional_db`, `django_db_reset_sequences`,
-///   `django_db_serialized_rollback`, or (in Django context) `live_server`,
+///   requesting `transactional_db`, `django_db_reset_sequences`, or (in Django context)
+///   `live_server`,
 /// - class bases `TransactionTestCase`, `APITransactionTestCase`, `LiveServerTestCase`,
 ///   `StaticLiveServerTestCase`, or `ChannelsLiveServerTestCase` (unqualified, dotted, or
 ///   locally aliased).
@@ -155,7 +152,9 @@ impl<'a> TransactionalDjangoFinder<'a> {
         }
         // `pytest.mark.django_db(transaction=False, reset_sequences=False, databases=None,
         //                        serialized_rollback=False, available_apps=None)`
-        for idx in [0usize, 1, 3] {
+        // Only `transaction` (arg 0) and `reset_sequences` (arg 1) enable transactional mode
+        // in `pytest-django`; `serialized_rollback` alone still uses ordinary `TestCase` / `db`.
+        for idx in [0usize, 1] {
             if let Some(arg) = call.arguments.args.get(idx)
                 && self.eval_flag_truthiness(arg) != Some(false)
             {
@@ -163,10 +162,8 @@ impl<'a> TransactionalDjangoFinder<'a> {
             }
         }
         for kw in &call.arguments.keywords {
-            if matches!(
-                kw.arg.as_deref(),
-                Some("transaction" | "reset_sequences" | "serialized_rollback")
-            ) && self.eval_flag_truthiness(&kw.value) != Some(false)
+            if matches!(kw.arg.as_deref(), Some("transaction" | "reset_sequences"))
+                && self.eval_flag_truthiness(&kw.value) != Some(false)
             {
                 return true;
             }
@@ -409,7 +406,10 @@ mod tests {
             "@pytest.mark.django_db(reset_sequences=True)\ndef test_rs(): pass\n"
         ));
         assert!(detect(
-            "@pytest.mark.django_db(serialized_rollback=True)\ndef test_sr(): pass\n"
+            "@pytest.mark.django_db(transaction=True, serialized_rollback=True)\ndef test_tx_sr(): pass\n"
+        ));
+        assert!(detect(
+            "@pytest.mark.django_db(reset_sequences=True, serialized_rollback=True)\ndef test_rs_sr(): pass\n"
         ));
         assert!(detect(
             "@pytest.mark.django_db(True)\ndef test_pos_tx(): pass\n"
@@ -418,7 +418,7 @@ mod tests {
             "@pytest.mark.django_db(False, True)\ndef test_pos_rs(): pass\n"
         ));
         assert!(detect(
-            "@pytest.mark.django_db(False, False, '__all__', True)\ndef test_pos_sr(): pass\n"
+            "@pytest.mark.django_db(True, False, '__all__', True)\ndef test_pos_tx_sr(): pass\n"
         ));
         assert!(detect(
             "from pytest import mark\n@mark.django_db(transaction=True)\ndef test_m(): pass\n"
@@ -445,7 +445,13 @@ mod tests {
             "@pytest.mark.django_db(databases='__all__')\ndef test_ord(): pass\n"
         ));
         assert!(!detect(
-            "@pytest.mark.django_db(transaction=False, reset_sequences=False, serialized_rollback=False)\ndef test_ord(): pass\n"
+            "@pytest.mark.django_db(serialized_rollback=True)\ndef test_sr_only(): pass\n"
+        ));
+        assert!(!detect(
+            "@pytest.mark.django_db(False, False, '__all__', True)\ndef test_pos_sr_only(): pass\n"
+        ));
+        assert!(!detect(
+            "@pytest.mark.django_db(transaction=False, reset_sequences=False, serialized_rollback=True)\ndef test_ord_sr(): pass\n"
         ));
         assert!(!detect(
             "pytestmark = pytest.mark.django_db\ndef test_ord(): pass\n"
@@ -475,7 +481,13 @@ mod tests {
     fn detects_transactional_fixtures_and_respects_django_context_for_live_server() {
         assert!(detect("def test_a(transactional_db): pass\n"));
         assert!(detect("def test_a(django_db_reset_sequences): pass\n"));
-        assert!(detect("def test_a(django_db_serialized_rollback): pass\n"));
+        assert!(detect(
+            "def test_a(transactional_db, django_db_serialized_rollback): pass\n"
+        ));
+        assert!(!detect("def test_a(django_db_serialized_rollback): pass\n"));
+        assert!(!detect(
+            "@pytest.mark.usefixtures('django_db_serialized_rollback')\ndef test_a(): pass\n"
+        ));
         assert!(detect("def test_a(live_server): pass\n"));
         assert!(!has_transactional_django_db(
             "def test_a(live_server): pass\n",
@@ -580,6 +592,11 @@ mod tests {
             "import pytest\n@pytest.mark.django_db(transaction=True)\ndef test_tx():\n    assert True\n",
         )
         .unwrap();
+        fs::write(
+            root.join("tests/test_serialized_rollback_only.py"),
+            "import pytest\n@pytest.mark.django_db(serialized_rollback=True)\ndef test_sr(django_db_serialized_rollback):\n    assert True\n",
+        )
+        .unwrap();
 
         let files = discover_test_files(root, &[], None, &PyrnConfig::default()).expect("discover");
         let by_path = |rel: &str| {
@@ -603,5 +620,12 @@ mod tests {
         let direct = by_path("tests/test_direct_tx.py");
         assert_eq!(direct.lane, ResourceLane::SqliteDjango);
         assert!(direct.has_transactional_django_db);
+
+        let sr_only = by_path("tests/test_serialized_rollback_only.py");
+        assert_eq!(sr_only.lane, ResourceLane::SqliteDjango);
+        assert!(
+            !sr_only.has_transactional_django_db,
+            "serialized_rollback alone uses ordinary TestCase/db and must stay in the ordinary tier"
+        );
     }
 }
