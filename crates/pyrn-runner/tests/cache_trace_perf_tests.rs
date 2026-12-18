@@ -1153,11 +1153,19 @@ async fn audit_callback_veto_stops_seed_tracing_across_units_without_affecting_e
     write_rel(
         &repo,
         "test_01_audit.py",
-        r#"import sys
+        r#"import os
+import sys
 
-def test_registers_audit_hook():
+def test_01_registers_audit_hook():
     sys.addaudithook(lambda event, args: None)
     assert True
+
+def test_02_same_unit_after_audit_veto():
+    installed = any(sys.monitoring.get_tool(i) == "pyrn-worker-tia" for i in range(6))
+    if os.environ.get("EXPECT_TRACED") == "1":
+        assert installed
+    else:
+        assert not installed
 "#,
     );
     write_rel(
@@ -1184,13 +1192,13 @@ def test_after_audit_veto():
         .await
         .expect("cold audit veto run");
     assert_eq!(cold.report.exit_code, 0, "{:?}", cold.report.results);
-    assert_eq!(cold.report.passed, 2, "{:?}", cold.report.results);
+    assert_eq!(cold.report.passed, 3, "{:?}", cold.report.results);
     assert_eq!(cold.cache_seeded, 0);
     assert!(cold.report.unverified_audit_callback);
     assert_eq!(
         cold.report.traces.len(),
         1,
-        "subsequent unit must skip seed tracing after unverified_audit_callback: {:?}",
+        "subsequent items and units must skip seed tracing after unverified_audit_callback: {:?}",
         cold.report.traces
     );
 
@@ -1210,7 +1218,8 @@ def test_after_audit_veto():
         "{:?}",
         explicit.report.results
     );
-    assert_eq!(explicit.report.traces.len(), 2);
+    assert_eq!(explicit.report.passed, 3, "{:?}", explicit.report.results);
+    assert_eq!(explicit.report.traces.len(), 3);
 }
 
 #[tokio::test]
@@ -3078,7 +3087,12 @@ async fn session_veto_stop_trace_and_pass2_fallback_invalidate_stale_traces_for_
         return;
     };
 
-    for mode in ["tia_cache_stop_trace", "pass2_fallback_session_veto"] {
+    for (mode, workers) in [
+        ("tia_cache_stop_trace", 1),
+        ("tia_cache_stop_trace", 2),
+        ("pass2_fallback_session_veto", 1),
+        ("pass2_fallback_session_veto", 2),
+    ] {
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo = tmp.path().join("repo");
         let third_party = tmp.path().join("ext_site");
@@ -3133,6 +3147,7 @@ def test_dynamic_asset():
         let make_opts = || {
             let mut opts = base_options(tmp.path(), &repo, &python);
             opts.run.cache_dir = Some(cache_dir.clone());
+            opts.run.workers = Some(workers);
             opts.run.tier = ConfidenceTier::StrictImpacted;
             opts.run.env_overrides.insert(
                 "PYTHONPATH".into(),
@@ -3164,10 +3179,13 @@ def test_dynamic_asset():
         // Edit `test_b_target.py` to switch to a third-party metadata probe on `asset_b.txt`
         // and introduce a session veto.
         if mode == "tia_cache_stop_trace" {
+            // Register the unverified audit hook at worker boot (`conftest.py`) so
+            // `StopSeedTrace` disarms tracing deterministically before `test_b_target.py`
+            // regardless of Run 1 timing history or worker count.
             write_rel(
                 &repo,
-                "test_a_veto.py",
-                "import sys\n\ndef test_veto():\n    sys.addaudithook(lambda event, args: None)\n",
+                "conftest.py",
+                "import sys\nsys.addaudithook(lambda event, args: None)\n",
             );
             write_rel(
                 &repo,
@@ -3184,7 +3202,7 @@ def test_dynamic_asset():
             );
             let mut run2_opts = make_opts();
             run2_opts.tia = true;
-            run2_opts.changed_files = vec!["test_a_veto.py".into(), "test_b_target.py".into()];
+            run2_opts.changed_files = vec!["test_b_target.py".into()];
             run2_opts
                 .run
                 .env_overrides

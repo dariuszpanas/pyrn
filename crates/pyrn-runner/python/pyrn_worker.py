@@ -1752,6 +1752,8 @@ def main() -> int:
                 tracer._dynamic_plugin_registered = True
             if dynamic_plugin_registered and trace_for_seed_only and trace_enabled:
                 _plugin_changed()
+            if trace_for_seed_only and trace_enabled and _TRACE._UNVERIFIED_AUDIT_CALLBACK:
+                _stop_seed_trace()
             raw_hashseed = os.environ.get("PYTHONHASHSEED", "").strip()
             hashseed_ok = bool(raw_hashseed) and raw_hashseed.isdigit()
             inipath = getattr(py_config, "inipath", None)
@@ -2024,7 +2026,10 @@ def main() -> int:
                         }
                     )
 
-                    if trace_enabled and poll_seed_veto and chan.seed_veto_pending():
+                    if trace_enabled and (
+                        (trace_for_seed_only and _TRACE._UNVERIFIED_AUDIT_CALLBACK)
+                        or (poll_seed_veto and chan.seed_veto_pending())
+                    ):
                         _stop_seed_trace()
                     observe_item = (
                         trace_enabled
