@@ -8,6 +8,11 @@ This project follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.
 
 ## [Unreleased]
 
+### Fixed
+
+- Fix flicker during single-line progress updates in Windows Terminal by
+  overwriting the line before clearing any leftover text ([#624](https://github.com/dariuszpanas/pyrn/issues/624)).
+
 ## [0.8.1] - 2026-12-18
 
 ### Added

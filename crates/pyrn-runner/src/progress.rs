@@ -12,6 +12,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 mod log;
+#[cfg(test)]
+mod tty_tests;
 use log::{Completion, Layout};
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -910,6 +912,14 @@ pub fn format_phase_line(
     } else {
         plain
     }
+}
+
+/// Build the update before writing to unbuffered stderr. A separate erase
+/// can reach the terminal a frame early and briefly blank the progress line.
+fn write_tty_line(writer: &mut impl Write, line: &str) -> std::io::Result<()> {
+    let frame = format!("\r{line}\x1b[K");
+    writer.write_all(frame.as_bytes())?;
+    writer.flush()
 }
 
 #[derive(Default)]
@@ -2038,8 +2048,7 @@ impl LiveProgress {
             snap.spinner_frame = frame;
             format_progress_line(&snap, max_w, self.use_color)
         };
-        let _ = write!(stderr, "\r\x1b[2K{line}");
-        let _ = stderr.flush();
+        let _ = write_tty_line(stderr, &line);
         self.rendered_any.store(true, Ordering::Release);
     }
 
@@ -2161,8 +2170,7 @@ impl DaemonProgressGuard {
                 };
                 if !stop_bg.load(Ordering::Acquire) {
                     let mut stderr = std::io::stderr().lock();
-                    let _ = write!(stderr, "\r\x1b[2K{line}");
-                    let _ = stderr.flush();
+                    let _ = write_tty_line(&mut stderr, &line);
                     rendered_bg.store(true, Ordering::Release);
                 }
                 tokio::time::sleep(SPINNER_INTERVAL).await;
