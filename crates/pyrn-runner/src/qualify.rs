@@ -107,7 +107,11 @@ impl QualifyTiming {
     /// Construct timing metrics from wall-clock millisecond measurements.
     #[must_use]
     pub fn from_wall_ms(pytest_ms: u64, pyrn_ms: u64) -> Self {
-        let speedup = (pyrn_ms > 0).then(|| pytest_ms as f64 / pyrn_ms as f64);
+        let speedup = if pyrn_ms == 0 {
+            None
+        } else {
+            Some(pytest_ms as f64 / pyrn_ms as f64)
+        };
         Self {
             pytest_ms,
             pyrn_ms,
