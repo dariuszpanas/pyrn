@@ -292,12 +292,16 @@ location. PyRN stops if the coverage database would disappear after the run.
 
 ### Following a run
 
-On an interactive terminal, `pyrn run -v` updates one line and prints the
-result list at the end. A progress bar appears when space permits. To see
-each test finish, run `pyrn run -v --progress log`. Each streamed test line
-starts with the test ID so you can copy it directly. The outcome follows
-in color. The duration in milliseconds and percentage complete line up at
-the right edge of the terminal. Narrow windows wrap without dropping text.
+In an interactive terminal, `pyrn run` updates the progress line in place. Each
+update replaces the previous text and clears any remaining characters at the
+end of the line, keeping the bar visible between updates.
+
+The progress bar appears when space permits. Add `-v` to print the result
+list at the end. To see each test finish, run `pyrn run -v --progress log`.
+Each streamed test line starts with the test ID so you can copy it directly.
+The outcome follows in color. The duration in milliseconds and percentage
+complete line up at the right edge of the terminal. Narrow windows wrap
+without dropping text.
 
 PyRN rounds the percentage of completed tests down to a whole number.
 While workers are still collecting tests, the estimated total can change.
